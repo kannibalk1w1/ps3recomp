@@ -22,10 +22,15 @@
 
 /* BE guest-memory accessors (defined in runtime/ppu/ppu_loader.cpp).
  * Signatures match runtime/ppu/ppu_memory.h (32-bit guest EA). */
+/* A translation unit that already sees ppu_memory.h's static inline accessors
+ * uses those (MSVC historically accepted the static-after-extern redeclaration
+ * as extension C4211 and resolved to the inline; standard C rejects it). */
+#ifndef PPU_MEMORY_H
 uint32_t vm_read32(uint32_t ea);
 uint64_t vm_read64(uint32_t ea);
 void     vm_write32(uint32_t ea, uint32_t v);
 void     vm_write64(uint32_t ea, uint64_t v);
+#endif
 
 /* ---- CellSpursTaskset (main memory, 128-byte aligned) --------------------
  * The PM reads the task bitsets to pick a ready task and the TaskInfo array for

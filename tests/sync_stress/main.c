@@ -13,8 +13,14 @@
  */
 
 #define WIN32_LEAN_AND_MEAN
+#ifdef _WIN32
 #include <windows.h>
 #include <process.h>
+#else
+/* POSIX: the same Win32 thread/wait/interlocked spellings, implemented on
+ * pthreads by runtime/platform/win32_compat.c (linked by CMakeLists.txt). */
+#include "platform/win32_compat.h"
+#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -56,7 +62,11 @@ static uint32_t guest_alloc(uint32_t size)
 /* Per-host-thread guest thread id (the runtime keys mutex ownership / cond
  * ownership checks off ppu_context.thread_id, and sys_cond.c / sys_semaphore.c
  * / sys_event.c's diagnostic levers key off yz_thread_current_id()). */
+#ifdef _WIN32
 static __declspec(thread) uint32_t t_tid = 0;
+#else
+static _Thread_local uint32_t t_tid = 0;
+#endif
 uint32_t yz_thread_current_id(void) { return t_tid; }
 
 static LONG volatile g_next_tid = 1;
@@ -86,6 +96,15 @@ size_t spu_elf_image_size(const uint8_t* image, size_t max_avail)
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size, uint32_t args_ea)
 {
     (void)image; (void)image_size; (void)args_ea;
+    return 0;
+}
+
+int spu_workload_dispatch_async_task(const uint8_t* image, uint32_t image_size,
+                                     uint32_t args_ea, uint32_t taskset_ea,
+                                     uint32_t task_id)
+{
+    (void)image; (void)image_size; (void)args_ea;
+    (void)taskset_ea; (void)task_id;
     return 0;
 }
 

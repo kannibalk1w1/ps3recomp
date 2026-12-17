@@ -64,7 +64,14 @@ if(MSVC)
     target_compile_definitions(sync_stress PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
     target_compile_options(sync_stress PRIVATE -Wall -Wextra -Wno-unused-parameter)
-    target_link_libraries(sync_stress PRIVATE pthread)
+    find_package(Threads REQUIRED)
+    target_link_libraries(sync_stress PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+if(NOT WIN32)
+    # The harness drives its worker threads through Win32 spellings; on POSIX
+    # those are the pthread-backed implementations in runtime/platform.
+    target_sources(sync_stress PRIVATE
+        "${PS3RECOMP_TREE_ROOT}/runtime/platform/win32_compat.c")
 endif()
 
 add_test(NAME sync_stress COMMAND sync_stress)

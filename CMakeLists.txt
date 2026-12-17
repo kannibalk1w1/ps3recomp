@@ -17,6 +17,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Options
 # ---------------------------------------------------------------------------
 option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
+option(PS3RECOMP_RSX_VULKAN_BRIDGE "Build the pinned Linux Vulkan FIFO adapter" OFF)
+option(PS3RECOMP_BUILD_GRAPHICS_TESTS "Build real Vulkan FIFO adapter tests" OFF)
+# Compile the runtime library with the same private definitions the Tokyo
+# Jungle title build adds (tokyojungle/CMakeLists.txt: image17 DMA callback,
+# MAIN write gate, prompt art). The title's cellGcmSys requires the first two,
+# so a standalone library build reproduces the title configuration only with
+# this ON. OFF keeps the historical standalone behaviour.
+option(PS3RECOMP_TITLE_RUNTIME_DEFS
+       "Build ps3recomp_runtime with the Tokyo Jungle title's private defines" OFF)
 
 # ---------------------------------------------------------------------------
 # Collect source files
@@ -83,6 +92,13 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+if(PS3RECOMP_TITLE_RUNTIME_DEFS)
+    target_compile_definitions(ps3recomp_runtime PRIVATE
+        PS3RECOMP_SPU_DMA_IMAGE17_CALLBACK
+        PS3RECOMP_SPU_MAIN_WRITE_GATE
+        PS3RECOMP_PROMPT_ART)
+endif()
+
 # Platform-specific link libraries
 if(WIN32)
     target_link_libraries(ps3recomp_runtime PRIVATE
@@ -91,6 +107,30 @@ if(WIN32)
         ole32       # COM for WASAPI audio
         bcrypt      # BCryptGenRandom for SSL RNG
     )
+else()
+    # POSIX hosts: cellPad/cellAudio select their SDL2 backends off Windows
+    # (#include <SDL2/SDL.h>), the runtime uses pthreads throughout
+    # (runtime/platform/win32_compat.c, sys_* syscalls, SPU/SPURS workers),
+    # libm for the SPU/RSX float helpers and libdl for the glibc stack probe.
+    # PUBLIC: a static archive carries no link dependencies of its own, so
+    # every consumer must link these too.
+    find_package(Threads REQUIRED)
+    find_package(SDL2 CONFIG QUIET)
+    if(NOT TARGET SDL2::SDL2)
+        find_package(PkgConfig QUIET)
+        if(PKG_CONFIG_FOUND)
+            pkg_check_modules(PS3RECOMP_SDL2 IMPORTED_TARGET sdl2)
+        endif()
+        if(TARGET PkgConfig::PS3RECOMP_SDL2)
+            add_library(SDL2::SDL2 ALIAS PkgConfig::PS3RECOMP_SDL2)
+        else()
+            message(FATAL_ERROR
+                "SDL2 development files not found: the non-Windows cellPad and "
+                "cellAudio backends require SDL2 (install SDL2 or set SDL2_DIR).")
+        endif()
+    endif()
+    target_link_libraries(ps3recomp_runtime PUBLIC
+        SDL2::SDL2 Threads::Threads m ${CMAKE_DL_LIBS})
 endif()
 
 # ---------------------------------------------------------------------------
@@ -117,12 +157,53 @@ endif()
 # ---------------------------------------------------------------------------
 if(PS3RECOMP_BUILD_TESTS)
     include(CTest)
+    if(WIN32)
+        add_executable(test_d3d12_depth_sample
+            libs/video/tests/test_d3d12_depth_sample.c
+            libs/video/rsx_d3d12_depth_sample.c)
+        target_link_libraries(test_d3d12_depth_sample PRIVATE d3d12 d3dcompiler)
+        add_test(NAME d3d12_depth_sample COMMAND test_d3d12_depth_sample)
+        set_tests_properties(d3d12_depth_sample PROPERTIES TIMEOUT 30)
+    endif()
+    add_executable(test_fp_decompiler
+        libs/video/tests/test_fp_decompiler.c
+        libs/video/rsx_fp_decompiler.c
+        libs/video/rsx_vp_decompiler.c
+    )
+    target_include_directories(test_fp_decompiler PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+    )
+    add_test(NAME fp_decompiler COMMAND test_fp_decompiler)
+    add_executable(spu_interp_selftest
+        runtime/spu/tests/spu_interp_selftest.c
+        runtime/spu/spu_interp.c
+    )
+    target_include_directories(spu_interp_selftest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu"
+    )
+    if(UNIX)
+        target_link_libraries(spu_interp_selftest PRIVATE m)
+    endif()
+    add_test(NAME spu_interp_selftest COMMAND spu_interp_selftest)
     add_subdirectory(tests/sync_stress)
+    add_subdirectory(tests/spurs_event_flag)
 endif()
 
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
+if(PS3RECOMP_RSX_VULKAN_BRIDGE)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "The staged Vulkan bridge currently supports Linux only")
+    endif()
+    if(PS3RECOMP_BUILD_GRAPHICS_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../experiments/graphics"
+                     "${CMAKE_CURRENT_BINARY_DIR}/graphics")
+endif()
+
 install(TARGETS ps3recomp_runtime
     ARCHIVE DESTINATION lib
     LIBRARY DESTINATION lib

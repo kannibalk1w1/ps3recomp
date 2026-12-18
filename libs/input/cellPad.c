@@ -319,6 +319,61 @@ void cellPadDebugPulse(u16 buttons, u32 hold_ms)
     s_linux_pulse_buttons = buttons;
     s_linux_pulse_until_ms = pad_linux_now_ms() + hold_ms;
 }
+/* TJ_PAD_CMD=<file>: remote input for tests (headless runs, the Deck over
+ * ssh). The poll checks the file every 50 ms; when it exists its first line
+ * is applied and the file removed:
+ *   <button> [hold_ms]      cross circle square triangle l1 r1 l2 r2 l3 r3
+ *                           start select up down left right (default 150 ms)
+ *   lstick <x> <y> [ms]     left stick, x/y in -1..1 (default 500 ms)
+ * e.g. echo cross > $TJ_PAD_CMD. Off unless the variable is set. */
+static volatile int s_linux_lstick_x = 128, s_linux_lstick_y = 128;
+static volatile unsigned long long s_linux_lstick_until_ms = 0;
+static void pad_linux_cmd_poll(void)
+{
+    static const char* path = NULL;
+    static int checked = 0;
+    static unsigned long long next_ms = 0;
+    if (!checked) { path = getenv("TJ_PAD_CMD"); checked = 1; }
+    if (!path || !*path) return;
+    const unsigned long long now = pad_linux_now_ms();
+    if (now < next_ms) return;
+    next_ms = now + 50;
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    char line[128] = {0};
+    const int got = fgets(line, sizeof(line), f) != NULL;
+    fclose(f);
+    remove(path);
+    if (!got) return;
+    char name[32] = {0};
+    float x = 0, y = 0;
+    unsigned ms = 0;
+    if (sscanf(line, "lstick %f %f %u", &x, &y, &ms) >= 2) {
+        if (x < -1) x = -1; if (x > 1) x = 1; if (y < -1) y = -1; if (y > 1) y = 1;
+        s_linux_lstick_x = (int)(128 + x * 127.5f);
+        s_linux_lstick_y = (int)(128 + y * 127.5f);
+        s_linux_lstick_until_ms = now + (ms ? ms : 500);
+        fprintf(stderr, "[pad-cmd] lstick %.2f %.2f %u ms\n", x, y, ms ? ms : 500);
+        return;
+    }
+    if (sscanf(line, "%31s %u", name, &ms) < 1) return;
+    static const struct { const char* n; u16 b; } k[] = {
+        {"cross", CELL_PAD_CTRL_CROSS}, {"circle", CELL_PAD_CTRL_CIRCLE},
+        {"square", CELL_PAD_CTRL_SQUARE}, {"triangle", CELL_PAD_CTRL_TRIANGLE},
+        {"l1", CELL_PAD_CTRL_L1}, {"r1", CELL_PAD_CTRL_R1}, {"l2", CELL_PAD_CTRL_L2},
+        {"r2", CELL_PAD_CTRL_R2}, {"l3", CELL_PAD_CTRL_L3}, {"r3", CELL_PAD_CTRL_R3},
+        {"start", CELL_PAD_CTRL_START}, {"select", CELL_PAD_CTRL_SELECT},
+        {"up", CELL_PAD_CTRL_UP}, {"down", CELL_PAD_CTRL_DOWN},
+        {"left", CELL_PAD_CTRL_LEFT}, {"right", CELL_PAD_CTRL_RIGHT},
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+        if (!strcmp(name, k[i].n)) {
+            cellPadDebugPulse(k[i].b, ms ? ms : 150);
+            fprintf(stderr, "[pad-cmd] %s %u ms\n", name, ms ? ms : 150);
+            return;
+        }
+    fprintf(stderr, "[pad-cmd] unknown command: %s", line);
+}
 static u16 pad_linux_pulse_buttons(void)
 {
     if (!s_linux_pulse_buttons) return 0;
@@ -1737,8 +1792,15 @@ static void pad_poll_sdl2_locked(void)
      * Circle = F/X/Esc, Square = E/C, Triangle = V/Q, L1/R1 = LCtrl/LShift,
      * L2/R2 = 1/3, L3/R3 = G/CapsLock, Select = Backspace, D-pad = arrows,
      * left stick = WASD, right stick = IJKL. */
-    if (SDL_WasInit(SDL_INIT_VIDEO)) {
-        const Uint8* k = SDL_GetKeyboardState(NULL);
+#if !defined(_WIN32)
+    pad_linux_cmd_poll();
+    const int remote = s_linux_pulse_buttons != 0 || s_linux_lstick_until_ms != 0;
+#else
+    const int remote = 0;
+#endif
+    if (SDL_WasInit(SDL_INIT_VIDEO) || remote) {
+        static const Uint8 k_none[SDL_NUM_SCANCODES];
+        const Uint8* k = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : k_none;
         PadHostState* p = &s_host_state[0];
         u16 kb = 0;
         if (k[SDL_SCANCODE_SPACE] || k[SDL_SCANCODE_Z] || k[SDL_SCANCODE_RETURN]) kb |= CELL_PAD_CTRL_CROSS;
@@ -1762,6 +1824,12 @@ static void pad_poll_sdl2_locked(void)
         if (k[SDL_SCANCODE_RIGHT] || k[SDL_SCANCODE_KP_6]) kb |= CELL_PAD_CTRL_RIGHT;
         int lx = 128 + (k[SDL_SCANCODE_D] ? 127 : 0) - (k[SDL_SCANCODE_A] ? 128 : 0);
         int ly = 128 + (k[SDL_SCANCODE_S] ? 127 : 0) - (k[SDL_SCANCODE_W] ? 128 : 0);
+#if !defined(_WIN32)
+        if (s_linux_lstick_until_ms) {
+            if (pad_linux_now_ms() < s_linux_lstick_until_ms) { lx = s_linux_lstick_x; ly = s_linux_lstick_y; }
+            else s_linux_lstick_until_ms = 0;
+        }
+#endif
         int rx = 128 + (k[SDL_SCANCODE_L] ? 127 : 0) - (k[SDL_SCANCODE_J] ? 128 : 0);
         int ry = 128 + (k[SDL_SCANCODE_K] ? 127 : 0) - (k[SDL_SCANCODE_I] ? 128 : 0);
         if (!p->connected) {

@@ -562,6 +562,37 @@ int rsx_prompt_texture_patch(uint32_t rsx_fmt, uint32_t w, uint32_t h,
         mode = v && !strcmp(v, "deck");
         if (mode) fprintf(stderr, "[tj-prompts] controller glyphs for the face buttons and START/SELECT\n");
     }
+    /* TJ_PROMPT_DUMP_ALL=1 (with TJ_PROMPT_DUMP): every distinct DXT5
+     * texture of 128x128 or more, to find where an on-screen glyph lives. */
+    static int dump_all = -1;
+    if (dump_all < 0) dump_all = getenv("TJ_PROMPT_DUMP_ALL") && getenv("TJ_PROMPT_DUMP");
+    if (dump_all > 0 && guest && w >= 128 && h >= 64 && (rsx_fmt & 0x9Fu) != 0x88u) {
+        static uint64_t seen_other[1024];
+        static unsigned nother;
+        const uint64_t hv = rsx_stream_hash64(guest, bytes);
+        int dup = 0;
+        for (unsigned i = 0; i < nother; i++) dup |= seen_other[i] == hv;
+        if (!dup && nother < 1024) {
+            seen_other[nother++] = hv;
+            fprintf(stderr, "[tj-prompts] texture fmt=0x%02X %ux%u bytes=%zu hash=%016llX\n",
+                    rsx_fmt, w, h, bytes, (unsigned long long)hv);
+        }
+    }
+    if (dump_all > 0 && guest && staging && (rsx_fmt & 0x9Fu) == 0x88u && w >= 128 && h >= 128 &&
+        (size_t)w * h == bytes) {
+        static uint64_t seen[512];
+        static unsigned nseen;
+        const uint64_t hv = rsx_stream_hash64(guest, bytes);
+        int dup = 0;
+        for (unsigned i = 0; i < nseen; i++) dup |= seen[i] == hv;
+        if (!dup && nseen < 512) {
+            seen[nseen++] = hv;
+            char name[64];
+            snprintf(name, sizeof(name), "all-%03u-%016llX", nseen, (unsigned long long)hv);
+            TjPromptAtlas u = { name, hv, (uint32_t)bytes, w, h, rsx_fmt, NULL, 0 };
+            tpa_dump(getenv("TJ_PROMPT_DUMP"), &u, staging, "orig");
+        }
+    }
     if (!mode || !guest || !staging || (rsx_fmt & 0x9Fu) != 0x88u) return 0;
     uint32_t n = 0;
     const TjPromptAtlas* table = tj_prompt_atlas_table(&n);

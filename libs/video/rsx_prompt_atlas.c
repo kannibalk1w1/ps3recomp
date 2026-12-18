@@ -102,6 +102,9 @@ static const TjPromptCell k_title_en3_cells[] = {
 static const TjPromptAtlas k_atlases[] = {
     {"effectTexPack_EN.pac[0]", 0x8C81BB63DB97BBB4ull, 1024u * 512u, 1024u, 512u, 0x88u,
      k_effect_en0_cells, (uint32_t)(sizeof(k_effect_en0_cells) / sizeof(k_effect_en0_cells[0]))},
+    /* The EU release (NPEA00275): same art and layout, different bytes. */
+    {"effectTexPack_EN.pac[0] EU", 0xAA414A4BC9C72785ull, 1024u * 512u, 1024u, 512u, 0x88u,
+     k_effect_en0_cells, (uint32_t)(sizeof(k_effect_en0_cells) / sizeof(k_effect_en0_cells[0]))},
     {"titleTexPack_EN.pac[3]", 0xE13FEE561726C941ull, 1920u * 1920u, 1920u, 1920u, 0x88u,
      k_title_en3_cells, (uint32_t)(sizeof(k_title_en3_cells) / sizeof(k_title_en3_cells[0]))},
 };
@@ -454,12 +457,23 @@ int tj_prompt_atlas_patch(const TjPromptAtlas* atlas, uint8_t* bc3, size_t bytes
         int aw = c->ax1 - c->ax0, ah = c->ay1 - c->ay0;
         art[i] = (uint8_t*)malloc((size_t)aw * (size_t)ah * 4u);
         if (!art[i]) { rc = -3; goto done; }
+        /* The renderer starts from the original art: it may draw over it
+         * (a glyph next to the game's own caption) or keep it whole. */
+        for (int y = 0; y < ah; y++)
+            for (int x = 0; x < aw; x++) {
+                const int X = c->ax0 + x, Y = c->ay0 + y;
+                uint8_t px[64];
+                tj_bc3_decode_block(bc3 + (size_t)(Y / 4) * pitch + (size_t)(X / 4) * 16u, px);
+                memcpy(art[i] + 4u * ((size_t)y * (size_t)aw + (size_t)x), px + 4 * ((Y & 3) * 4 + (X & 3)), 4);
+            }
         PadPromptArtSpec spec;
         spec.style = (PadPromptStyle)c->style;
         spec.button = c->button;
         spec.lit = c->lit;
         spec.caption = c->caption;
-        if (pad_prompt_art_render(&spec, labels, aw, ah, art[i]) != 0) { rc = -2; goto done; }
+        const int ar = pad_prompt_art_render(&spec, labels, aw, ah, art[i]);
+        if (ar == 1) { free(art[i]); art[i] = NULL; continue; }   /* keep this cell */
+        if (ar != 0) { rc = -2; goto done; }
         for (int by = c->cy0 / 4; by <= (c->cy1 - 1) / 4; by++)
             for (int bx = c->cx0 / 4; bx <= (c->cx1 - 1) / 4; bx++)
                 tb[(size_t)by * bw + (size_t)bx] = 1;
@@ -477,7 +491,7 @@ int tj_prompt_atlas_patch(const TjPromptAtlas* atlas, uint8_t* bc3, size_t bytes
                 int X = (int)bx * 4 + (t & 3), Y = (int)by * 4 + (t >> 2);
                 for (uint32_t i = 0; i < atlas->cell_count; i++) {
                     const TjPromptCell* c = &atlas->cells[i];
-                    if (X < c->cx0 || X >= c->cx1 || Y < c->cy0 || Y >= c->cy1) continue;
+                    if (!art[i] || X < c->cx0 || X >= c->cx1 || Y < c->cy0 || Y >= c->cy1) continue;
                     uint8_t* d = px + 4 * t;
                     if (X >= c->ax0 && X < c->ax1 && Y >= c->ay0 && Y < c->ay1) {
                         const uint8_t* s = art[i] + 4u * ((size_t)(Y - c->ay0) * (size_t)(c->ax1 - c->ax0) +
@@ -512,6 +526,86 @@ done:
     return rc;
 }
 
+/* The Vulkan draw engine's texture hook (Linux port). Called with the guest
+ * bytes and the staging copy of every single-level 2D texture it uploads;
+ * for a known button atlas (by content hash) the staging copy is patched.
+ * TJ_PROMPTS=deck turns it on (controller face-button glyphs, drawn by
+ * pad_prompt_glyph.c). TJ_PROMPT_DUMP=<dir> writes each matched atlas,
+ * before and after, as <dir>/<name>.{orig,patched}.<w>x<h>.rgba.
+ * Returns 1 when the staging copy was changed. */
+#include "rsx_stream_hash.h"
+static void tpa_dump(const char* dir, const TjPromptAtlas* a, const uint8_t* bc3, const char* tag)
+{
+    const uint32_t bw = a->w / 4u, bh = a->h / 4u;
+    uint8_t* img = (uint8_t*)malloc((size_t)a->w * a->h * 4u);
+    if (!img) return;
+    for (uint32_t by = 0; by < bh; by++)
+        for (uint32_t bx = 0; bx < bw; bx++) {
+            uint8_t px[64];
+            tj_bc3_decode_block(bc3 + ((size_t)by * bw + bx) * 16u, px);
+            for (int r = 0; r < 4; r++)
+                memcpy(img + 4u * ((size_t)(by * 4u + (uint32_t)r) * a->w + bx * 4u), px + 16 * r, 16);
+        }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.%s.%ux%u.rgba", dir, a->name, tag, a->w, a->h);
+    FILE* f = fopen(path, "wb");
+    if (f) { fwrite(img, 1, (size_t)a->w * a->h * 4u, f); fclose(f); }
+    free(img);
+}
+
+int rsx_prompt_texture_patch(uint32_t rsx_fmt, uint32_t w, uint32_t h,
+                             const uint8_t* guest, size_t bytes, uint8_t* staging)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char* v = getenv("TJ_PROMPTS");
+        mode = v && !strcmp(v, "deck");
+        if (mode) fprintf(stderr, "[tj-prompts] controller glyphs for the face buttons and START/SELECT\n");
+    }
+    if (!mode || !guest || !staging || (rsx_fmt & 0x9Fu) != 0x88u) return 0;
+    uint32_t n = 0;
+    const TjPromptAtlas* table = tj_prompt_atlas_table(&n);
+    int shape = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (table[i].w == w && table[i].h == h && table[i].bytes == bytes) shape = 1;
+    if (!shape) return 0;
+    const TjPromptAtlas* a = tj_prompt_atlas_find(rsx_stream_hash64(guest, bytes), bytes, w, h);
+    if (!a) {
+        const unsigned long long hv = (unsigned long long)rsx_stream_hash64(guest, bytes);
+        fprintf(stderr, "[tj-prompts] %ux%u DXT5 atlas-sized texture with an unknown hash %016llX\n",
+                w, h, hv);
+        const char* dump = getenv("TJ_PROMPT_DUMP");
+        if (dump) {
+            char name[64];
+            snprintf(name, sizeof(name), "unknown-%016llX", hv);
+            TjPromptAtlas u = { name, hv, (uint32_t)bytes, w, h, rsx_fmt, NULL, 0 };
+            tpa_dump(dump, &u, staging, "orig");
+        }
+        return 0;
+    }
+    const char* dump = getenv("TJ_PROMPT_DUMP");
+    if (dump) tpa_dump(dump, a, staging, "orig");
+    PadPromptLabels labels;
+    memset(&labels, 0, sizeof(labels));
+    TjPromptPatchInfo info;
+    const int rc = tj_prompt_atlas_patch(a, staging, bytes, w / 4u * 16u, &labels, 1, NULL, NULL, &info);
+    if (rc != 0) {
+        fprintf(stderr, "[tj-prompts] %s: patch failed (%d), original art kept\n", a->name, rc);
+        return 0;
+    }
+    if (dump) tpa_dump(dump, a, staging, "patched");
+    fprintf(stderr, "[tj-prompts] patched %s: %u blocks, %.1f ms\n", a->name, info.blocks,
+            info.ms_art + info.ms_encode);
+    return 1;
+}
+
 #else  /* !PS3RECOMP_PROMPT_ART */
-typedef int rsx_prompt_atlas_disabled;   /* ISO C: a unit needs one declaration */
+#include <stddef.h>
+#include <stdint.h>
+int rsx_prompt_texture_patch(uint32_t rsx_fmt, uint32_t w, uint32_t h,
+                             const uint8_t* guest, size_t bytes, uint8_t* staging)
+{
+    (void)rsx_fmt; (void)w; (void)h; (void)guest; (void)bytes; (void)staging;
+    return 0;
+}
 #endif

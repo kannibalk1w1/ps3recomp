@@ -81,9 +81,12 @@ typedef struct PadPromptArtSpec {
 } PadPromptArtSpec;
 
 /* Renders one prompt into rgba (w*h*4 bytes, R,G,B,A, straight alpha, rows
- * w*4 bytes apart). Fully transparent pixels carry the plate colour, so
- * bilinear filtering of the texture shows no light fringe. Returns 0 on
- * success, nonzero when GDI could not create its surfaces. */
+ * w*4 bytes apart), which holds the original glyph's pixels on entry. Fully
+ * transparent pixels carry the plate colour, so bilinear filtering of the
+ * texture shows no light fringe. Returns 0 on success, 1 to keep the original
+ * glyph unchanged, other values when rendering failed (GDI surfaces).
+ * Windows draws PC key caps (GDI); other hosts draw controller face-button
+ * glyphs (pad_prompt_glyph.c, TJ_PROMPTS=deck). */
 int pad_prompt_art_render(const PadPromptArtSpec* spec, const PadPromptLabels* labels,
                           int w, int h, uint8_t* rgba);
 

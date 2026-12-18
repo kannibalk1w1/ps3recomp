@@ -87,6 +87,10 @@ int tj_prompt_atlas_patch(const TjPromptAtlas* atlas, uint8_t* bc3, size_t bytes
                           uint32_t pitch, const PadPromptLabels* labels, int quality,
                           uint8_t* intended, uint8_t* touched, TjPromptPatchInfo* info);
 
+/* Draw-engine texture hook: patch a known atlas's staging copy (see .c). */
+int rsx_prompt_texture_patch(uint32_t rsx_fmt, uint32_t w, uint32_t h,
+                             const uint8_t* guest, size_t bytes, uint8_t* staging);
+
 #ifdef __cplusplus
 }
 #endif

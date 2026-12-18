@@ -301,7 +301,7 @@ static void flip_status_store(u32 value)
  * at the end of each TJ-HLE-PERF window (same 2 s window, main PPU thread).
  * flip_poll times the guest's own GetFlipStatus loop: first WAITING poll to
  * the next non-WAITING poll on the same thread (Tokyo Jungle func_001F31D4:
- * GetFlipStatus + sys_timer_usleep(100) at lr 0x001F3200).
+ * GetFlipStatus + sys_timer_usleep(100) at lr 0x001F3200 US / 0x001F32D0 EU).
  * -----------------------------------------------------------------------*/
 enum { GCM_WAIT_CH_FLIP, GCM_WAIT_CH_FIFO, GCM_WAIT_CHANNELS };
 enum { GCM_WAIT_SITE_SETWAITFLIP, GCM_WAIT_SITE_RECYCLE, GCM_WAIT_SITE_WINDOW,

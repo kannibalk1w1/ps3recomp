@@ -116,7 +116,11 @@ static void trace_tj_loading_wait(ppu_context* ctx, uint64_t usec)
 #endif
     if (enabled < 0)
         enabled = getenv("TJ_LOADING_WAIT_TRACE") ? 1 : 0;
-    if (!enabled || usec != 100 || (uint32_t)ctx->lr != 0x00213A2C)
+    /* lr is the return of the call just before the inline usleep(100) sc:
+     * US NPUA80523 0x00213A2C, EU NPEA00275 0x00213AFC (+0xD0 band; EU ELF
+     * has li r3,100 / li r11,141 / sc right after it). */
+    const uint32_t lr = (uint32_t)ctx->lr;
+    if (!enabled || usec != 100 || (lr != 0x00213A2Cu && lr != 0x00213AFCu))
         return;
 
     const uint32_t task = (uint32_t)ctx->gpr[31];

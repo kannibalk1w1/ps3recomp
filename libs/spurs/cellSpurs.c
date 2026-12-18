@@ -1529,8 +1529,31 @@ s32 _cellSpursTaskAttributeInitialize(CellSpursTaskAttribute* attr, u32 revision
      * the PPU spun on its completion word.  Restrict the corrected handoff to
      * the two title-owned embedded task ELFs so older title paths keep their
      * existing attribute interpretation. */
-    if ((u32)eaElf == 0x002C9A00u || (u32)eaElf == 0x002C7000u)
-        argument_ea = sizeContext;
+    /* The embedded ELF EAs differ by EBOOT: 0x002C9A00/0x002C7000 in the
+     * build this was first found on, 0x002C9B00/0x002C7100 in the EU
+     * release (NPEB). Missing the EU pair left MLAA (0x002C9B00) waking
+     * with r3=0, DMAing its descriptor from EA 0 and never completing,
+     * which hung the first Survival frame. Only take r8 when it really
+     * looks like a guest EA, not a context size. The block is only 8-byte
+     * aligned in the EU run (0x06E9C098); its word 0 is the 64-byte-aligned
+     * descriptor EA the task DMAs. */
+    {
+        const u32 elf = (u32)eaElf;
+        const int tj_elf = elf == 0x002C9A00u || elf == 0x002C7000u ||
+                           elf == 0x002C9B00u || elf == 0x002C7100u;
+        if (tj_elf && sizeContext >= 0x10000u && !(sizeContext & 0x3u) &&
+            sizeContext < 0x40000000u)
+            argument_ea = sizeContext;
+    }
+    if (spurs_trace_enabled()) {
+        const u32 cand[3] = { (u32)eaContext, sizeContext, (u32)(uintptr_t)argument };
+        for (int c = 0; c < 3; c++) {
+            if (cand[c] < 0x10000u || cand[c] >= 0x40000000u) continue;
+            fprintf(stderr, "[cellSpurs] TAI cand%d 0x%08X:", c, cand[c]);
+            for (u32 o = 0; o < 0x30; o += 4) fprintf(stderr, " %08X", vm_read32(cand[c] + o));
+            fprintf(stderr, "\n");
+        }
+    }
     vm_write32(attr_ea + TATTR_LS_PATTERN_EA, ls_pattern_ea);
     vm_write32(attr_ea + TATTR_ARGUMENT_EA, argument_ea);
     if (spurs_trace_enabled())

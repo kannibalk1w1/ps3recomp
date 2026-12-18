@@ -337,6 +337,16 @@ void cellPadDebugAnalogPulse(u8 left_x, u8 left_y, u32 hold_ms)
 
 #if PAD_BACKEND_SDL2
 static SDL_GameController* s_sdl_controllers[PAD_MAX_HOST_PORTS];
+
+/* SDL's joystick code is not safe against a second thread pumping events:
+ * on the Steam Deck (SDL2 over SDL3, Steam's virtual pad present in Game
+ * Mode) a cellPad poll on a guest thread racing the renderer's
+ * SDL_PollEvent corrupted the heap inside cellPadInit. Every SDL call here
+ * and the renderer's pump (graphics bridge) take this lock. */
+#include <pthread.h>
+static pthread_mutex_t s_sdl_lock = PTHREAD_MUTEX_INITIALIZER;
+void ps3recomp_sdl_lock(void)   { pthread_mutex_lock(&s_sdl_lock); }
+void ps3recomp_sdl_unlock(void) { pthread_mutex_unlock(&s_sdl_lock); }
 static int s_sdl_inited = 0;
 #endif
 
@@ -1644,7 +1654,15 @@ static u8 pad_sdl_trigger_to_u8(int raw)
     return (u8)val;
 }
 
+static void pad_poll_sdl2_locked(void);
 static void pad_poll_sdl2(void)
+{
+    ps3recomp_sdl_lock();
+    pad_poll_sdl2_locked();
+    ps3recomp_sdl_unlock();
+}
+
+static void pad_poll_sdl2_locked(void)
 {
     SDL_GameControllerUpdate();
 
@@ -1769,6 +1787,7 @@ static void pad_poll_sdl2(void)
 
 static void pad_init_backend(void)
 {
+    ps3recomp_sdl_lock();
     if (!s_sdl_inited) {
         if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
             SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
@@ -1784,16 +1803,19 @@ static void pad_init_backend(void)
             s_sdl_controllers[i] = SDL_GameControllerOpen(i);
         }
     }
+    ps3recomp_sdl_unlock();
 }
 
 static void pad_shutdown_backend(void)
 {
+    ps3recomp_sdl_lock();
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         if (s_sdl_controllers[i]) {
             SDL_GameControllerClose(s_sdl_controllers[i]);
             s_sdl_controllers[i] = NULL;
         }
     }
+    ps3recomp_sdl_unlock();
 }
 
 #endif /* PAD_BACKEND_SDL2 */
@@ -2309,12 +2331,14 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
 
 #if PAD_BACKEND_SDL2
     if (port_no < PAD_MAX_HOST_PORTS && s_sdl_controllers[port_no]) {
+        ps3recomp_sdl_lock();
         SDL_GameControllerRumble(
             s_sdl_controllers[port_no],
             (Uint16)(large_motor * 257),
             (Uint16)(small_motor * 257),
             100 /* duration ms */
         );
+        ps3recomp_sdl_unlock();
     }
 #endif
 

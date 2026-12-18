@@ -33,6 +33,12 @@ typedef struct rsx_gcm_tap {
     void (*unsupported)(u32 reason);
     void (*tile)(u32 index, u32 location, u32 offset, u32 size, u32 pitch,
                  u32 compression, u32 bank, u32 bound);
+    /* Optional: an exact 1:1 copy of w x h 32-bit A8R8G8B8 pixels (NV3089
+     * SRCCOPY, unit scale) offered before the CPU copy. Nonzero: the observer
+     * did it on the GPU, so the CPU copy and both guest_read/guest_wrote are
+     * skipped (guest memory at the destination is not written). */
+    int  (*gpu_copy)(u32 src_location, u32 src_offset, u32 src_pitch,
+                     u32 dst_location, u32 dst_offset, u32 dst_pitch, u32 w, u32 h);
 } rsx_gcm_tap;
 /* Register before guest execution starts; NULL unregisters. */
 void rsx_gcm_set_tap(const rsx_gcm_tap* tap);

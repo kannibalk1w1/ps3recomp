@@ -1741,8 +1741,8 @@ void cellGcm_frame_prof_snapshot(CellGcmFrameProfSnapshot* out)
     out->current = s_gcm_context_ea ? vm_read32(s_gcm_context_ea + 0x8) : 0;
 }
 
-/* Last time the title polled a still-pending flip (QPC). Read at vblank by the
- * Tokyo Jungle 30->60 FPS signal below. */
+/* Last time the title polled a still-pending flip (get_timestamp_ns). Read at
+ * vblank by the Tokyo Jungle 30->60 FPS signal below. */
 static atomic_ullong s_tj_flip_wait_poll_qpc = 0;
 
 /* NID: 0xE315A0B2 */
@@ -1756,12 +1756,13 @@ u32 cellGcmGetFlipStatus(void)
      * every wait-for-flip loop exit on its first poll, so titles ran
      * completely unpaced (wave: 95 fps with a fixed-dt simulation). */
     u32 status = flip_status_load();
+    if (status == CELL_GCM_FLIP_STATUS_WAITING)
+        atomic_store_explicit(&s_tj_flip_wait_poll_qpc, get_timestamp_ns(),
+                              memory_order_relaxed);
 #ifdef _WIN32
     if (status == CELL_GCM_FLIP_STATUS_WAITING) {
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
-        atomic_store_explicit(&s_tj_flip_wait_poll_qpc, (unsigned long long)now.QuadPart,
-                              memory_order_relaxed);
         gcm_flip_poll_observe(status, (u64)now.QuadPart);
     } else {
         gcm_flip_poll_observe(status, 0);
@@ -1837,7 +1838,6 @@ void cellGcm_request_tick(void)
  * into one call (missed handler vblanks) and the put != get share. */
 static void tj_flip_gov_trace_vblank(void)
 {
-#ifdef _WIN32
     static int enabled = -1;
     static u32 last_tick, last_mode, calls, folded, busy, ticks;
     static unsigned long long window_end;
@@ -1857,7 +1857,7 @@ static void tj_flip_gov_trace_vblank(void)
                 last_mode, mode, tick);
         last_mode = mode;
     }
-    const unsigned long long now = GetTickCount64();
+    const unsigned long long now = get_timestamp_ns() / 1000000ull;
     if (!window_end) window_end = now + 1000;
     if (now >= window_end) {
         fprintf(stderr, "[tj-flipgov] N=%u ticks=%u handler_calls=%u folded=%u "
@@ -1865,7 +1865,6 @@ static void tj_flip_gov_trace_vblank(void)
         calls = folded = busy = ticks = 0;
         window_end = now + 1000;
     }
-#endif
 }
 
 /* TJ_FORCE_FLIP60=1 (measurement only): clear the game's own
@@ -1890,13 +1889,9 @@ static void tj_force_flip60_vblank(void)
  * (its frame is done early) and the FIFO looks idle. Demotion is unchanged. */
 static void tj_flip_promote_vblank(void)
 {
-#ifdef _WIN32
     static int enabled = -1;
-    static long long freq;
     if (enabled < 0) {
-        LARGE_INTEGER f;
-        enabled = getenv("TJ_FLIP_PROMOTE") != NULL && QueryPerformanceFrequency(&f);
-        freq = enabled ? f.QuadPart : 0;
+        enabled = getenv("TJ_FLIP_PROMOTE") != NULL;
         if (enabled) fprintf(stderr, "[tj-flipgov] 60 FPS return signal on\n");
     }
     if (!enabled) return;
@@ -1917,13 +1912,11 @@ static void tj_flip_promote_vblank(void)
     if (vm_read32(0x00C0410Cu) != 2) return;
     if (vm_read32(GCM_CONTROL_GUEST_ADDR) != vm_read32(GCM_CONTROL_GUEST_ADDR + 4))
         return;                        /* the title's handler counts this one */
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    const unsigned long long now = get_timestamp_ns();
     const unsigned long long poll = atomic_load_explicit(&s_tj_flip_wait_poll_qpc,
                                                          memory_order_relaxed);
-    if (poll && (unsigned long long)now.QuadPart - poll < (unsigned long long)(freq / 500))
+    if (poll && now - poll < 2000000ull)
         vm_write32(0x00C0411Cu, vm_read32(0x00C0411Cu) + 1);   /* within 2 ms */
-#endif
 }
 
 /* Only the selected interrupt owner may consume pending work. Check ownership
@@ -3229,6 +3222,22 @@ static int gcm_scaled_image_in(u32 in_point)
             const u32 tap_dpitch = desc.dst_pitch ? desc.dst_pitch : (u32)(desc.out_x + desc.out_width) * tap_dbpp;
             /* Swizzled destinations are a texture layout no colour target
              * aliases: only the linear case is offered to the tap. */
+            /* A 1:1 A8R8G8B8 copy the GPU observer can do itself (Tokyo
+             * Jungle's frame -> blur atlas, four times a frame). */
+            const rsx_gcm_tap* tap = s_gcm_tap;
+            struct rsx_scaled_blit_exact_region er;
+            if (!swizzled_destination && tap && tap->gpu_copy &&
+                desc.src_format == 3u && desc.dst_format == 10u &&
+                rsx_scaled_blit_exact_rgba_region(&desc, &er) &&
+                tap->gpu_copy(tap_src_local ? 0u : 1u,
+                              s_gcm2d.scaled.in_offset + (u32)er.src_y * tap_spitch + (u32)er.src_x * 4u,
+                              tap_spitch,
+                              tap_dst_local ? 0u : 1u,
+                              tap_dst_off + (u32)er.dst_y * tap_dpitch + (u32)er.dst_x * 4u,
+                              tap_dpitch, er.width, er.height)) {
+                result = RSX_SCALED_BLIT_OK;
+                goto tap_copied;
+            }
             if (!swizzled_destination) {
                 gcm_tap_span(0, tap_src_local, s_gcm2d.scaled.in_offset, tap_spitch,
                              (u32)desc.in_width * tap_sbpp, desc.in_height);
@@ -3244,6 +3253,7 @@ static int gcm_scaled_image_in(u32 in_point)
                     dst_ea, swizzled_staging, swizzled_width, swizzled_x,
                     swizzled_y, swizzled_copy_width, swizzled_copy_height,
                     swizzled_bpp, swizzled_log2_width, swizzled_log2_height);
+        tap_copied:
             if (tj_gcm2d_perf)
                 tj_gcm2d_perf_call.phase_ns[TJ_GCM2D_PERF_CPU_BLIT] +=
                     get_timestamp_ns() - tj_gcm2d_cpu_start;

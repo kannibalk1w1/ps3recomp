@@ -106,7 +106,7 @@ if(PS3RECOMP_BUILD_GRAPHICS_TESTS)
         add_executable(test_graphics_gpu_observer_boundary
             tests/test_gpu_observer_boundary.c tests/host_stubs.c
             "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/memory/mode9_access_probe.c"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../compression9-review/io_wrappers.c")
+            tests/io_wrappers.c)
         target_include_directories(test_graphics_gpu_observer_boundary PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/memory")
         target_compile_definitions(test_graphics_gpu_observer_boundary PRIVATE

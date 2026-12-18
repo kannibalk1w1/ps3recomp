@@ -1880,6 +1880,25 @@ static void tj_force_flip60_vblank(void)
     if (enabled && vm_read8(0x003B439Cu) != 0) vm_write8(0x003B439Cu, 0);
 }
 
+/* TJ_FLIP_HOLD30=1: keep Tokyo Jungle's governor in its 30 FPS mode. Since
+ * the Vulkan bridge keeps GPU work queued (put != get at vblank), the game's
+ * own promotion fires, and on a machine that only just makes 60 it switched
+ * between 60 and 30 every few seconds. With this the mode (N at 0xC0410C)
+ * stays 2 and the count it promotes on (0xC0411C) stays 0: a steady 30. */
+static void tj_flip_hold30_vblank(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("TJ_FLIP_HOLD30");
+        enabled = v && strcmp(v, "0") != 0;
+        if (enabled) fprintf(stderr, "[tj-flipgov] holding 30 FPS mode\n");
+    }
+    if (!enabled) return;
+    const u32 mode = vm_read32(0x00C0410Cu);
+    if (mode == 1u) vm_write32(0x00C0410Cu, 2u);
+    if (mode == 1u || mode == 2u) vm_write32(0x00C0411Cu, 0u);
+}
+
 /* TJ_FLIP_PROMOTE=1: let Tokyo Jungle's own governor return to 60 FPS.
  * In 30 FPS mode it promotes only after frames where at least 2 vblanks saw
  * put != get, i.e. the next frame was already queued behind the flip wait.
@@ -1943,6 +1962,7 @@ void ppu_gcm_pump(void)
         tj_flip_gov_trace_vblank();
         tj_force_flip60_vblank();
         tj_flip_promote_vblank();
+        tj_flip_hold30_vblank();
         ydkj_restore_handler_opd(vblank_opd, s_vblank_handler_code);
         g_ps3_guest_caller(vblank_opd, (uint64_t)s_vblank_count,
                            0, 0, 0, 0, 0, 0, 0);

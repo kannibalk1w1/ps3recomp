@@ -200,7 +200,7 @@ if(PS3RECOMP_RSX_VULKAN_BRIDGE)
     if(PS3RECOMP_BUILD_GRAPHICS_TESTS)
         enable_testing()
     endif()
-    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../experiments/graphics"
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/vulkan-bridge"
                      "${CMAKE_CURRENT_BINARY_DIR}/graphics")
 endif()
 

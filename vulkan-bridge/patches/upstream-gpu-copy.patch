@@ -1,0 +1,123 @@
+--- a/rsx_draw_engine.c
++++ b/rsx_draw_engine.c
+@@ -1245,6 +1245,54 @@
+     g.surfaces[slot].feedback_pass = 0;   /* a shared own-target copy no longer shows the target */
+ }
+ 
++/* An exact 1:1 copy of 32-bit pixels between two A8R8G8B8 colour surfaces
++ * (NV3089 SRCCOPY at unit scale), done on the GPU in command order instead of
++ * guest_read -> CPU copy -> guest_wrote. Tokyo Jungle copies each finished
++ * frame into its blur atlas that way, four times a frame: every one a wait for
++ * the GPU, a read-back, a CPU copy and an upload.
++ *
++ * The rectangles resolve exactly as the CPU path's do: each start address to
++ * the one surface holding it, clipped to that surface. The copy is taken only
++ * when the source surface covers everything the destination surface gets;
++ * otherwise (and for anything but two distinct A8R8G8B8 surfaces) it returns 0
++ * and the caller copies on the CPU. Guest memory at the destination is not
++ * written: what lands outside the destination surface is only in guest memory
++ * on the CPU path, and the destination surface is marked as rendered so a
++ * later CPU read of it is read back. Returns 1 when done. */
++extern int rsx_vk_eng_copy_region(u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h);
++int rsx_draw_engine_gpu_copy(u32 src_loc, u32 src_off, u32 src_pitch,
++                             u32 dst_loc, u32 dst_off, u32 dst_pitch, u32 w, u32 h)
++{
++    if (!g.ready || !src_pitch || !dst_pitch || !w || !h) return 0;
++    u32 sxb = 0, sy = 0, dxb = 0, dy = 0;
++    const u32 ss = eng_surface_at(src_loc, src_off, src_pitch, &sxb, &sy);
++    const u32 ds = eng_surface_at(dst_loc, dst_off, dst_pitch, &dxb, &dy);
++    if (ss == ENG_INVALID || ds == ENG_INVALID || ss == ds) return 0;
++    const eng_surface* s = &g.surfaces[ss];
++    const eng_surface* d = &g.surfaces[ds];
++    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || d->fmt != RSX_BE_FMT_R8G8B8A8 ||
++        !s->handle || !d->handle || s->dummy_colour_target || d->dummy_colour_target ||
++        (sxb & 3u) || (dxb & 3u))
++        return 0;
++    const u32 sx = sxb / 4u, dx = dxb / 4u;
++    if (sx >= s->w || sy >= s->h || dx >= d->w || dy >= d->h) return 0;
++    /* What the destination surface receives on the CPU path ... */
++    const u32 cw = w < d->w - dx ? w : d->w - dx;
++    const u32 ch = h < d->h - dy ? h : d->h - dy;
++    /* ... must all come from the source surface. */
++    if (cw > s->w - sx || ch > s->h - sy) return 0;
++    if (!rsx_vk_eng_copy_region(s->handle, sx, sy, d->handle, dx, dy, cw, ch)) return 0;
++    eng_surface* dm = &g.surfaces[ds];
++    dm->color_serial = ++g.write_serial;
++    dm->guest_dirty = 1;
++    dm->transfer_dirty = 1;
++    dm->feedback_pass = 0;
++    if (eng_coherence_log())
++        fprintf(stderr, "[rsx engine] gpu_copy surface 0x%08X %u,%u -> surface 0x%08X %u,%u: %ux%u\n",
++                s->offset, sx, sy, d->offset, dx, dy, cw, ch);
++    return 1;
++}
++
+ static u32 eng_current_surface(void)
+ {
+     u32 slots[RSX_BE_MAX_COLOR_TARGETS];
+--- a/rsx_vulkan_backend.c
++++ b/rsx_vulkan_backend.c
+@@ -3875,6 +3875,63 @@
+     }
+     return rc ? 0 : snap;
+ }
++/* rsx_draw_engine_gpu_copy's copy: guest pixels (sx, sy) of colour target
++ * `src` to (dx, dy) of `dst`, w x h, in command order (batched like a depth
++ * snapshot). At a render scale each side copies its own scaled pixels; equal
++ * scales copy, different ones blit. Returns 1 when recorded. */
++int rsx_vk_eng_copy_region(u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("PS3RECOMP_VK_GPU_COPY");
++        enabled = !(e && !strcmp(e, "0"));
++    }
++    if (!enabled || !s_vk.device) return 0;
++    const vk_eng_obj* a = vk_eng_get(src, VK_ENG_COLOR);
++    const vk_eng_obj* b = vk_eng_get(dst, VK_ENG_COLOR);
++    if (!a || !b || a == b || a->snapshot || b->snapshot || a->fmt != b->fmt ||
++        sx + w > a->w || sy + h > a->h || dx + w > b->w || dy + h > b->h)
++        return 0;
++    const u32 S = vk_osc(a), T = vk_osc(b);
++    const int batch = vk_eb_active();
++    int rc = (batch && s_eb_pending) ? 0 : vk_begin();
++    if (rc) return 0;
++    if (batch) vk_cmd_after_everything(s_vk.cmd);
++    vk_barrier_image(a->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    vk_barrier_image(b->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    if (S == T) {
++        VkImageCopy c = {
++            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .srcOffset = { (int32_t)(sx * S), (int32_t)(sy * S), 0 },
++            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .dstOffset = { (int32_t)(dx * S), (int32_t)(dy * S), 0 },
++            .extent = { w * S, h * S, 1 },
++        };
++        pvkCmdCopyImage(s_vk.cmd, a->im.img, VK_IMAGE_LAYOUT_GENERAL,
++                        b->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
++    } else {
++        VkImageBlit bl = {
++            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .srcOffsets = { { (int32_t)(sx * S), (int32_t)(sy * S), 0 },
++                            { (int32_t)((sx + w) * S), (int32_t)((sy + h) * S), 1 } },
++            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .dstOffsets = { { (int32_t)(dx * T), (int32_t)(dy * T), 0 },
++                            { (int32_t)((dx + w) * T), (int32_t)((dy + h) * T), 1 } },
++        };
++        pvkCmdBlitImage(s_vk.cmd, a->im.img, VK_IMAGE_LAYOUT_GENERAL,
++                        b->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
++                        S > T ? vk_rs_down_filter(a->fmt) : VK_FILTER_NEAREST);
++    }
++    /* The copy, visible to whatever draws into or samples the target next. */
++    vk_barrier_image(b->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    if (batch) {
++        if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
++    } else if (vk_submit_and_wait()) {
++        return 0;
++    }
++    return 1;
++}
++
+ /* ---- depth as colour --------------------------------------------------------
+  * A Z24S8 depth target the title samples as a linear A8R8G8B8 texture of its
+  * own pitch (Tokyo Jungle reads its shadow map and its scene depth that way,

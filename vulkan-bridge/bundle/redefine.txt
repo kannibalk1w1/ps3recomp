@@ -1,0 +1,4 @@
+rsx_set_backend rsx_vkb_host_set_legacy_backend
+rsx_get_backend rsx_vkb_host_get_legacy_backend
+cellGcmResolveIO rsx_vkb_host_resolve_io
+cellGcm_replay_display_buffers_to_engine rsx_vkb_host_replay_display_buffers

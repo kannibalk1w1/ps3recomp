@@ -1,0 +1,24 @@
+--- a/rsx_draw_engine.c
++++ b/rsx_draw_engine.c
+@@ -1633,6 +1633,8 @@
+     return 1;
+ }
+ 
++int rsx_prompt_texture_patch(u32 rsx_fmt, u32 w, u32 h, const u8* guest, size_t bytes, u8* staging);
++
+ /* Decode a guest texture out of guest memory and hand every face and level to
+  * the backend. Returns the backend handle, or 0. `into`, when nonzero, is an
+  * existing 2D texture of exactly this key to rewrite instead of creating one
+@@ -1715,6 +1717,12 @@
+             rsx_texture_decode(g.tex_staging, tl->dst_row_bytes,
+                                face + lv[m].offset, lv[m].w, lv[m].h, tl,
+                                rsx_texture_argb_is_rgba());
++            /* Host hook (Tokyo Jungle Linux port): a known button atlas gets
++             * controller glyphs in its staging copy; guest memory, and so
++             * the cache's content hash, keep the original. */
++            if (faces == 1u && nlv == 1u && lv[0].offset == 0u &&
++                (u64)tl->dst_row_bytes * tl->rows == lv[0].tl.face_bytes)
++                (void)rsx_prompt_texture_patch(fmt, w, h, face, lv[0].tl.face_bytes, g.tex_staging);
+             g.be->texture_upload(g.be->user, handle, f, m, lv[m].w, lv[m].h,
+                                  g.tex_staging, tl->dst_row_bytes, tl->rows);
+         }

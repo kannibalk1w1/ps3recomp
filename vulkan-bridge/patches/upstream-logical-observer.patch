@@ -1,0 +1,274 @@
+--- a/rsx_draw_engine.c
++++ b/rsx_draw_engine.c
+@@ -285,6 +285,14 @@
+ /* rsx_dsp_* locations are RSX_LOCATION_LOCAL = 0 / _MAIN = 1;
+  * cellGcmResolveLocated's argument is the opposite sense (1 = local), and
+  * getting that backwards resolves every VRAM object through the IO table. */
++#include "rsx_vk_engine_observer.h"
++static rsx_vkb_engine_observer_fn s_bridge_observer;
++void rsx_draw_engine_bridge_set_access_observer(rsx_vkb_engine_observer_fn fn)
++{ s_bridge_observer = fn; }
++static void bridge_observe(u32 op, u32 loc, u32 off, u64 span)
++{ if (s_bridge_observer) s_bridge_observer(op, loc, off, span ? span : 1); }
++static void bridge_observe_z(u32 op, const eng_zdepth* z)
++{ bridge_observe(op, z->location, z->offset, (u64)z->h * (z->pitch ? z->pitch : (u64)z->w * 4)); }
+ static rsx_vertex_guest_ptr_fn s_guest_reader;
+ static void* s_guest_user;
+ 
+@@ -298,6 +306,7 @@
+                                u32 min_bytes)
+ {
+     (void)user;
++    bridge_observe(VKB_OBS_GUEST_POINTER, location, offset, min_bytes);
+     if (!min_bytes || min_bytes > (256u << 20)) return NULL;
+     if (s_guest_reader) return s_guest_reader(s_guest_user, location, offset, min_bytes);
+     if (!vm_base) return NULL;
+@@ -882,6 +891,8 @@
+     if (!want_w) want_w = g.width;
+     if (!want_h) want_h = g.height;
+ 
++    bridge_observe(VKB_OBS_COLOUR_RESOURCE, location, offset,
++                   (u64)want_h * (pitch ? pitch : (u64)want_w * 4));
+     u32 slot = ENG_MAX_SURFACES;
+     for (u32 i = 0; i < g.n_surfaces; i++)
+         if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) {
+@@ -1022,6 +1033,7 @@
+  * it did). */
+ static u32 eng_surface_at(u32 location, u32 offset, u32 pitch, u32* xb, u32* y)
+ {
++    bridge_observe(VKB_OBS_COLOUR_RESOURCE, location, offset, 1);
+     u32 best = ENG_INVALID;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         const eng_surface* s = &g.surfaces[i];
+@@ -1099,6 +1111,7 @@
+ 
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+ {
++    bridge_observe(VKB_OBS_GUEST_POINTER, location, offset, (u64)pitch * h);
+     s_bridge_readback_ok = 0;
+     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
+     u32 xb = 0, y = 0;
+@@ -1149,6 +1162,7 @@
+ 
+ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+ {
++    bridge_observe(VKB_OBS_GUEST_POINTER, location, offset, (u64)pitch * h);
+     if (!g.ready || !g.be->color_target_write || !pitch || !w || !h) return;
+     u32 x = 0, y = 0;
+     const u32 slot = eng_surface_at(location, offset, pitch, &x, &y);
+@@ -1208,6 +1222,7 @@
+     if (want_w > ENG_MAX_SURFACE_DIM || want_h > ENG_MAX_SURFACE_DIM)
+         return ENG_INVALID;
+ 
++    bridge_observe(VKB_OBS_DEPTH_RESOURCE, location, offset, (u64)want_w * want_h * 4);
+     u32 slot = ENG_MAX_ZDEPTHS;
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+         eng_zdepth* z = &g.zdepths[i];
+@@ -1282,6 +1297,7 @@
+ static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
+ {
+     eng_zdepth* z = &g.zdepths[slot];
++    bridge_observe_z(VKB_OBS_DEPTH_SNAPSHOT, z);
+     if (!z->handle || !z->had_write) return 0;
+     /* The texture covers the top-left tex_w x tex_h of the zeta. The host
+      * depth target is at least canvas-sized (eng_zdepth_get), so a 128x160
+@@ -1336,6 +1352,7 @@
+ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
+ {
+     eng_zdepth* z = &g.zdepths[slot];
++    bridge_observe_z(VKB_OBS_DEPTH_AS_COLOUR, z);
+     const u32 base_fmt = t->format & RSX_TEX_FMT_BASE_MASK & ~(u32)RSX_TEX_FMT_UNNORM;
+     const int z16 = z->zfmt == 1u;      /* SURFACE_FORMAT Z16 */
+     const int bytes = base_fmt == RSX_TEX_FMT_A8R8G8B8 && !z16 && !rsx_texture_argb_is_rgba();
+@@ -1620,6 +1637,7 @@
+     const u32 span = depth > 1 ? eng_texture_span_3d(fmt, w, h, depth, levels, pitch)
+                                : eng_texture_span(fmt, w, h, levels, pitch, cube);
+     if (!span) return 0;
++    bridge_observe(VKB_OBS_TEXTURE_CACHE, location, offset, span);
+ 
+     /* A scene binds the same few hundred textures every frame, and a linear
+      * scan of the whole cache per bind averaged several hundred entries.
+@@ -1821,6 +1839,7 @@
+ static int eng_zdepth_to_guest(u32 slot)
+ {
+     eng_zdepth* z = &g.zdepths[slot];
++    bridge_observe_z(VKB_OBS_DEPTH_TO_GUEST, z);
+     if (!z->guest_dirty) return 1;
+     if (!g.be->depth_readback || !z->handle) return 0;
+     const u32 bpp = (z->zfmt == 1u) ? 2u : 4u;      /* SURFACE_FORMAT Z16 = 1 */
+@@ -2364,6 +2383,7 @@
+ static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
+                                      const u32* targets, u32 n_targets)
+ {
++    if (zslot < g.n_zdepths) bridge_observe_z(VKB_OBS_DEPTH_BOUNDS, &g.zdepths[zslot]);
+     eng_dbz_pass_note(targets, n_targets, zslot);
+     s_dbz.unit = 0; s_dbz.copy = 0;
+     if (g.be->set_depth_bounds || !g.be->depth_snapshot || !rs->depth_bounds_test ||
+@@ -3052,6 +3072,9 @@
+          * program is skipped: resolving it would cost a cache check, and an
+          * aliased surface a store to guest memory, for nothing. */
+         if (!t.enabled || !((tex_used >> u) & 1u)) continue;
++        /* Initial logical-clear diagnostics reject views before ANY cache lookup.
++         * Complex view footprints are unproved, so conservatively cover all bytes. */
++        bridge_observe(VKB_OBS_FRAGMENT_VIEW, t.location, t.offset, UINT64_MAX);
+         mask |= 1u << u;
+         eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
+         samplers[u].border = eng_border_class(t.format, t.border_color);
+@@ -3185,6 +3208,7 @@
+         if (!((vtex_mask >> u) & 1u)) continue;
+         rsx_dsp_vertex_texture vt;
+         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
++        bridge_observe(VKB_OBS_VERTEX_VIEW, vt.location, vt.offset, UINT64_MAX);
+         eng_decode_sampler(vt.filter, vt.wrap, vt.control0, &samplers[u]);
+         samplers[u].border = eng_border_class(vt.format, vt.border_color);
+         /* A vertex unit has no crossbar, so its remap is the identity. */
+@@ -3343,6 +3367,7 @@
+ static void pd_write_depth(u32 zslot, const char* path, float* lo_out, float* hi_out)
+ {
+     const eng_zdepth* z = &g.zdepths[zslot];
++    bridge_observe_z(VKB_OBS_DEPTH_DUMP, z);
+     *lo_out = *hi_out = -1.0f;
+     if (!g.be->depth_readback || !z->handle) return;
+     const u32 w = z->used_w && z->used_w < z->w ? z->used_w : z->w;
+@@ -3623,6 +3648,7 @@
+ 
+ static void sink_end(void* user, const rsx_dispatch* r)
+ {
++    bridge_observe(VKB_OBS_DRAW, RSX_LOCATION_LOCAL, 0, UINT64_MAX);
+ #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+     /* Reproduce the measured fork's existing within-draw-only memo as a
+      * second baseline, without changing normal builds. */
+@@ -3892,6 +3918,9 @@
+ 
+ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+ {
++    rsx_dsp_surface bridge_sf; rsx_dsp_get_surface(&g.rsx, &bridge_sf);
++    bridge_observe(VKB_OBS_CLEAR, bridge_sf.zeta_location, bridge_sf.zeta_offset,
++                   (u64)bridge_sf.clip_h * bridge_sf.zeta_pitch);
+     (void)user; (void)r;
+     if (!g.ready) return;
+     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+@@ -4044,6 +4073,10 @@
+ static void eng_present(u32 buffer_id)
+ {
+     if (!g.ready) return;
++    if (buffer_id < 8 && g.display_buffers[buffer_id].valid) {
++        const eng_display_buffer* d = &g.display_buffers[buffer_id];
++        bridge_observe(VKB_OBS_PRESENT, d->location, d->offset, (u64)d->pitch * d->height);
++    } else bridge_observe(VKB_OBS_PRESENT, RSX_LOCATION_LOCAL, 0, UINT64_MAX);
+     const u32 target = eng_present_surface(buffer_id);
+     if (target == ENG_INVALID) return;
+     g.surfaces[target].last_use = g.frames;
+@@ -4303,6 +4336,10 @@
+ }
+ int rsx_draw_engine_bridge_presentable(u32 id)
+ {
++    if (id < 8 && g.display_buffers[id].valid) {
++        const eng_display_buffer* d = &g.display_buffers[id];
++        bridge_observe(VKB_OBS_PRESENT, d->location, d->offset, (u64)d->pitch * d->height);
++    }
+     if (!g.ready || id >= 8 || !g.display_buffers[id].valid) return 0;
+     const eng_display_buffer* d = &g.display_buffers[id];
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+@@ -4359,3 +4396,101 @@
+     free(pixels);
+     return ok ? 0 : -1;
+ }
++
++/* Metadata lifecycle regression with the original allocation/reuse function.
++ * Temporary no-allocation backend avoids allocating 64 large Vulkan images;
++ * the actual attachment table/backend are restored before returning. */
++static int bridge_test_create_fails;
++static u32 bridge_test_create(void* user, u32 w, u32 h)
++{ (void)user; (void)w; (void)h; return bridge_test_create_fails ? 0 : 0xF0000000u; }
++static void bridge_test_release(void* user, u32 handle) { (void)user; (void)handle; }
++static u32 bridge_test_provenance_lifecycle(void)
++{
++    eng_zdepth saved[ENG_MAX_ZDEPTHS]; memcpy(saved, g.zdepths, sizeof saved);
++    u32 saved_n = g.n_zdepths, saved_frames = g.frames, result = 0;
++    const rsx_draw_backend* saved_backend = g.be;
++    rsx_draw_backend mock = *g.be;
++    mock.depth_target_create = bridge_test_create;
++    mock.depth_target_release = bridge_test_release;
++    mock.texture_release = bridge_test_release;
++    g.be = &mock;
++    for (u32 failure = 0; failure < 2; failure++) {
++        memcpy(g.zdepths, saved, sizeof saved); g.n_zdepths = 1;
++        g.zdepths[0].location = 0; g.zdepths[0].offset = 0x740000;
++        g.zdepths[0].w = 1280; g.zdepths[0].h = 720; g.zdepths[0].bridge_safe_clear = 1;
++        bridge_test_create_fails = failure;
++        (void)eng_zdepth_get(0, 0x740000, 1281, 720);
++        if (!g.zdepths[0].bridge_safe_clear) result |= 1u << failure;
++    }
++    bridge_test_create_fails = 0;
++    memset(g.zdepths, 0, sizeof g.zdepths); g.n_zdepths = ENG_MAX_ZDEPTHS;
++    g.frames = ENG_EVICT_MIN_AGE + 1;
++    for (u32 i = 0; i < ENG_MAX_ZDEPTHS; i++) {
++        g.zdepths[i].location = 0; g.zdepths[i].offset = i << 20;
++        g.zdepths[i].w = 1280; g.zdepths[i].h = 720;
++        g.zdepths[i].handle = 0xF0000000; g.zdepths[i].bridge_safe_clear = 1;
++    }
++    u32 slot = eng_zdepth_get(0, 0xF000000, 1280, 720);
++    if (slot < ENG_MAX_ZDEPTHS && !g.zdepths[slot].bridge_safe_clear) result |= 4;
++    memset(g.zdepths, 0, sizeof g.zdepths); g.n_zdepths = 0;
++    g.zdepths[0].bridge_safe_clear = 1;
++    slot = eng_zdepth_get(0, 0x740000, 1280, 720);
++    if (slot == 0 && !g.zdepths[0].bridge_safe_clear) result |= 8;
++    memcpy(g.zdepths, saved, sizeof saved); g.n_zdepths = saved_n;
++    g.frames = saved_frames; g.be = saved_backend;
++    return result;
++}
++/* Synthetic audit entry: drive the real private entry points against an actual
++ * attachment/cache. No logical completion policy is enabled by this helper. */
++u32 rsx_draw_engine_bridge_exercise_observer(u32 op)
++{
++    const u32 off = 0x740000, w = 1280, h = 720, pitch = 5120;
++    const u32 fmt = RSX_TEX_FMT_A8R8G8B8 | RSX_TEX_FMT_LINEAR;
++    u32 zslot = ENG_INVALID;
++    for (u32 i = 0; i < g.n_zdepths; i++)
++        if (g.zdepths[i].location == 0 && g.zdepths[i].offset == off) zslot = i;
++    if (!g.ready || zslot == ENG_INVALID) return 0;
++    switch (op) {
++    case 0: return g.zdepths[zslot].bridge_safe_clear != 0;
++    case 15: return bridge_test_provenance_lifecycle();
++    case 16: {
++        const rsx_draw_backend* saved = g.be; rsx_draw_backend no_rect = *g.be;
++        no_rect.clear_depth_stencil_rect = NULL; g.be = &no_rect;
++        rsx_draw_engine_method(0x08C0, (w / 2) << 16);
++        sink_clear(NULL, &g.rsx, 3); g.be = saved;
++        return g.zdepths[zslot].bridge_safe_clear != 0;
++    }
++    case VKB_OBS_GUEST_POINTER: return eng_guest_ptr(NULL, 0, off, 1) != NULL;
++    case VKB_OBS_COLOUR_RESOURCE: return eng_surface_get(0, off, w, h, RSX_BE_FMT_R8G8B8A8, pitch, 1);
++    case VKB_OBS_DEPTH_RESOURCE: return eng_zdepth_get(0, off, w + 1, h);
++    case VKB_OBS_DEPTH_SNAPSHOT: return eng_zdepth_snapshot(zslot, w, h);
++    case VKB_OBS_DEPTH_AS_COLOUR: {
++        rsx_dsp_texture t = {0}; t.location = 0; t.offset = off; t.width = w;
++        t.height = h; t.pitch = pitch; t.format = fmt; t.mipmaps = 1; t.dimension = 2;
++        return eng_zdepth_as_color(zslot, &t);
++    }
++    case VKB_OBS_DEPTH_TO_GUEST: return eng_zdepth_to_guest(zslot);
++    case VKB_OBS_DEPTH_BOUNDS: {
++        rsx_be_render_state rs = {0}; rs.depth_bounds_test = 1;
++        eng_depth_bounds_prepare(zslot, &rs, NULL, 0); return 1;
++    }
++    case VKB_OBS_FRAGMENT_VIEW: case VKB_OBS_VERTEX_VIEW: {
++        u32 base = op == VKB_OBS_FRAGMENT_VIEW ? 0x1A00 : 0x0900;
++        rsx_draw_engine_method(base, off);
++        rsx_draw_engine_method(base + 4, (1u << 16) | (fmt << 8) | (2u << 4) | 1u);
++        rsx_draw_engine_method(base + 12, 0x80000000u);
++        rsx_draw_engine_method(base + 24, (w << 16) | h);
++        rsx_draw_engine_method(op == VKB_OBS_FRAGMENT_VIEW ? 0x1840 : base + 16, pitch);
++        u32 textures[RSX_BE_MAX_TEXTURES] = {0}; rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES] = {{0}};
++        return op == VKB_OBS_FRAGMENT_VIEW ? sink_bind_textures(NULL, 0, ENG_INVALID, 1, textures, samplers)
++             : sink_bind_vertex_textures(1, textures, samplers);
++    }
++    case VKB_OBS_TEXTURE_CACHE: return eng_texture_slot(0, off, fmt, w, h, 1, pitch, 0, 0xAAE4, 1);
++    case VKB_OBS_DEPTH_DUMP: { float lo, hi; pd_write_depth(zslot, NULL, &lo, &hi); return 1; }
++    case VKB_OBS_DRAW: sink_end(NULL, &g.rsx); return 1;
++    case VKB_OBS_CLEAR: sink_clear(NULL, &g.rsx, 3); return 1;
++    case VKB_OBS_PRESENT:
++        rsx_draw_engine_set_display_buffer(1, 0, off, pitch, w, h); eng_present(1); return 1;
++    default: return 0;
++    }
++}

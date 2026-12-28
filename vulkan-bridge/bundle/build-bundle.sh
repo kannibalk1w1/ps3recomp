@@ -30,6 +30,7 @@ git -C "$VKH" diff --quiet HEAD -- include || { echo "Vulkan headers modified" >
 cp "$V/rsx_draw_engine.c" "$OUT/rsx_draw_engine.c"
 cp "$V/rsx_fp_decompiler.c" "$OUT/rsx_fp_decompiler.c"
 cp "$V/rsx_vulkan_backend.c" "$OUT/rsx_vulkan_backend.c"
+cp "$V/rsx_vertex_compact.c" "$OUT/rsx_vertex_compact.c"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-bridge-evidence.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-logical-observer.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-render-parity.patch"
@@ -44,6 +45,8 @@ patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-gpu-copy.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-texture-hook.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-gpu-kick.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-defer-destroy.patch"
+patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-merge-passes.patch"
+patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-cpu-hot-paths.patch"
 CC="${CC:-clang}"; CXX="${CXX:-clang++}"
 INC=(-I"$U/include" -I"$V" -I"$HERE/../bridge" -I"$U/runtime/spu" -I"$VKH/include" -isystem /usr/include/SDL2)
 DEF=(-DGLSLANG_IS_SHARED_LIBRARY=1 -DPS3RECOMP_RSX_VULKAN -D_GNU_SOURCE -DPS3RECOMP_HAVE_SPIRV_TRANSLATION=1)
@@ -56,6 +59,7 @@ for f in "${C_SRCS[@]}"; do
   if [ "$f" = rsx_draw_engine ]; then src="$OUT/rsx_draw_engine.c"; fi
   if [ "$f" = rsx_fp_decompiler ]; then src="$OUT/rsx_fp_decompiler.c"; fi
   if [ "$f" = rsx_vulkan_backend ]; then src="$OUT/rsx_vulkan_backend.c"; fi
+  if [ "$f" = rsx_vertex_compact ]; then src="$OUT/rsx_vertex_compact.c"; fi
   "$CC" -c -std=gnu17 "${CFL[@]}" "${DEF[@]}" "${INC[@]}" "$src" -o "$OBJ/$f.o" 2> "$OBJ/$f.log"
   objs+=("$OBJ/$f.o")
 done
@@ -91,6 +95,6 @@ nm -g --defined-only "$OUT/rsx_vk_engine_bundle.o" | awk '{print $3}' | sort -u 
   "$CC" --version | head -1
   "$CXX" --version | head -1
   ld --version | head -1
-  sha256sum "$HERE/../patches/upstream-bridge-evidence.patch" "$HERE/../patches/upstream-logical-observer.patch" "$HERE/../patches/upstream-render-parity.patch" "$HERE/../patches/upstream-feedback-blend.patch" "$HERE/../patches/upstream-clip-origin.patch" "$HERE/../patches/upstream-transfer-blend.patch" "$HERE/../patches/upstream-post-aa.patch" "$HERE/../patches/upstream-render-scale.patch" "$HERE/../patches/upstream-depth-sample.patch" "$HERE/../patches/upstream-scale-box.patch" "$HERE/../patches/upstream-gpu-copy.patch" "$HERE/../patches/upstream-texture-hook.patch" "$HERE/../patches/upstream-gpu-kick.patch" "$HERE/../patches/upstream-defer-destroy.patch" "$HERE/../bridge/rsx_vk_post_aa.spv.h" "$HERE/../bridge/rsx_vk_depth_argb.spv.h" "$HERE/../bridge/rsx_vk_box_down.spv.h" "$HERE/../bridge/rsx_vk_engine_observer.h" "$HERE/exports.txt" "$HERE/redefine.txt" "$OUT/rsx_vk_engine_bundle.o"
+  sha256sum "$HERE/../patches/upstream-bridge-evidence.patch" "$HERE/../patches/upstream-logical-observer.patch" "$HERE/../patches/upstream-render-parity.patch" "$HERE/../patches/upstream-feedback-blend.patch" "$HERE/../patches/upstream-clip-origin.patch" "$HERE/../patches/upstream-transfer-blend.patch" "$HERE/../patches/upstream-post-aa.patch" "$HERE/../patches/upstream-render-scale.patch" "$HERE/../patches/upstream-depth-sample.patch" "$HERE/../patches/upstream-scale-box.patch" "$HERE/../patches/upstream-gpu-copy.patch" "$HERE/../patches/upstream-texture-hook.patch" "$HERE/../patches/upstream-gpu-kick.patch" "$HERE/../patches/upstream-defer-destroy.patch" "$HERE/../patches/upstream-merge-passes.patch" "$HERE/../patches/upstream-cpu-hot-paths.patch" "$HERE/../bridge/rsx_vk_post_aa.spv.h" "$HERE/../bridge/rsx_vk_depth_argb.spv.h" "$HERE/../bridge/rsx_vk_box_down.spv.h" "$HERE/../bridge/rsx_vk_engine_observer.h" "$HERE/exports.txt" "$HERE/redefine.txt" "$OUT/rsx_vk_engine_bundle.o"
 } > "$OUT/manifest.txt"
 echo "bundle: $(wc -l < "$OUT/exported.txt") exported, $(wc -l < "$OUT/undefined.txt") undefined"

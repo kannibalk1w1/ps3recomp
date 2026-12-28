@@ -1046,15 +1046,21 @@ static s32 process_guest_file_op(const char* save_path, uint32_t set_ea)
     host_set.fileBuf = request.buffer_ea ? vm_base + request.buffer_ea : NULL;
 
     s32 result = process_file_op(save_path, &host_set);
-    printf("[cellSaveData] file op=%u name='%s' offset=%u requested=%u excSize=%d\n",
-           request.operation, file_name, request.offset, request.size, result);
+    printf("[cellSaveData] file op=%u name='%s' offset=%u requested=%u buf=0x%08X excSize=%d\n",
+           request.operation, file_name, request.offset, request.size, request.buffer_ea, result);
     return result;
 }
 
 static s32 callback_result_error(s32 result)
 {
-    if (result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
-        return CELL_SAVEDATA_ERROR_NODATA;
+    /* Any callback error, ERR_NODATA included, is CELL_SAVEDATA_ERROR_CBRESULT
+     * (0x8002B401), as on hardware and in RPCS3. Tokyo Jungle's title state
+     * machine compares against exactly that value to build and autosave its
+     * first profile. ERROR_NODATA (turned into CELL_OK by the AutoLoad entries)
+     * made it think a save had loaded, and it later autosaved a blank profile:
+     * every animal locked, 0 points. Found by Deftones565/Tokyojunglevulkan
+     * patch 0070 (MIT). */
+    (void)result;
     return CELL_SAVEDATA_ERROR_CBRESULT;
 }
 
@@ -1764,12 +1770,9 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
 
     s32 result = savedata_execute_guest_auto(checked_dir, 0, setBuf, funcStat,
                                               funcFile, userdata);
-    if (result == CELL_SAVEDATA_ERROR_NODATA) {
-        /* Tokyo Jungle's first-boot funcStat returns ERR_NODATA after observing
-         * isNewData=1. It then expects the synchronous AutoLoad call itself to
-         * succeed so its state machine can continue into new-profile setup. */
-        return CELL_OK;
-    }
+    /* A first-boot funcStat answering ERR_NODATA gets ERROR_CBRESULT back
+     * (callback_result_error). That is what Tokyo Jungle's new-profile path
+     * waits for; the old CELL_OK here left its profile blank. */
     return result;
 }
 
@@ -1830,13 +1833,7 @@ s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
 
     s32 result = savedata_execute_guest_auto(checked_dir, 0, setBuf, funcStat,
                                               funcFile, userdata);
-    if (result == CELL_SAVEDATA_ERROR_NODATA) {
-        /* Same first-boot compat return as cellSaveDataAutoLoad2 above (flОw
-         * calls this old non-_2 variant): ERR_NODATA from funcStat on a new
-         * profile must not surface as an error, or the title parks in
-         * MODE_AUTO_LOAD. See the longer note there. */
-        return CELL_OK;
-    }
+    /* Same as cellSaveDataAutoLoad2 above. */
     return result;
 }
 

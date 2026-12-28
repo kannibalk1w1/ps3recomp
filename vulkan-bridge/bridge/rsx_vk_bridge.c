@@ -141,6 +141,8 @@ static struct {
     uint64_t t0, last_print, frames;
     uint64_t prefix_n, prefix_ns, flush_ns, readback_n, readback_ns;
     uint64_t gread_n, gread_ns, gwrote_n, gwrote_ns, present_ns, depth_to_guest_n, depth_obs_n, readback_bytes, gcopy_n;
+    uint64_t lazy_n; /* texture-read releases published without a GPU wait */
+    uint64_t why[4]; /* prefix completions by reason: other(reference/interrupt), texture label, release, acquire */
 } P;
 static uint64_t perf_now(void)
 { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
@@ -159,11 +161,12 @@ static void perf_frame(void)
     if (now - P.last_print < 2000000000ull) return;
     double f = P.frames ? (double)P.frames : 1.0, ms = 1e-6;
     fprintf(stderr, "[vkb-perf] fps=%.1f per-frame: prefix=%.1f(%.2fms, flush %.2fms) readback=%.1f(%.2fms) "
-            "readMB=%.1f gread=%.1f(%.2fms) gwrote=%.1f(%.2fms) gcopy=%.1f depth_to_guest=%.1f depth_gpu=%.1f present=%.2fms\n",
+            "readMB=%.1f gread=%.1f(%.2fms) gwrote=%.1f(%.2fms) gcopy=%.1f depth_to_guest=%.1f depth_gpu=%.1f present=%.2fms why=o%.1f/t%.1f/r%.1f/a%.1f lazy=%.1f\n",
             P.frames / ((now - P.last_print) / 1e9),
             P.prefix_n / f, P.prefix_ns * ms / f, P.flush_ns * ms / f, P.readback_n / f, P.readback_ns * ms / f,
             P.readback_bytes / f / 1e6, P.gread_n / f, P.gread_ns * ms / f, P.gwrote_n / f, P.gwrote_ns * ms / f, P.gcopy_n / f,
-            P.depth_to_guest_n / f, P.depth_obs_n / f, P.present_ns * ms / f);
+            P.depth_to_guest_n / f, P.depth_obs_n / f, P.present_ns * ms / f,
+            P.why[0] / f, P.why[1] / f, P.why[2] / f, P.why[3] / f, P.lazy_n / f);
     uint64_t t0 = P.t0; memset(&P, 0, sizeof P); P.t0 = t0; P.last_print = now;
 }
 
@@ -583,12 +586,36 @@ static uint64_t check_draws(void)
 
 int rsx_vkb_complete_prefix(uint32_t reason)
 {
-    (void)reason;
     if (!B.active) return -1;
+    /* PS3RECOMP_VKB_LAZY_TEXTURE_RELEASE=1 (development policy): publish an
+     * NV4097 texture-read semaphore release (0x1D74, reason 1) without the
+     * GPU wait. The label tells the guest that earlier draws are done READING
+     * guest memory. The engine reads every texture, vertex, index and
+     * constant from guest memory on the CPU when it records a draw (batched
+     * draws copy into the backend's staging rings; unbatched ones submit at
+     * once), and rsx_flush_pending_draws ran before this call, so those reads
+     * already happened. Colour and depth stay on the GPU in this policy, so
+     * there is nothing to write back either. Tokyo Jungle releases ~40 of
+     * these a Survival frame; each was a full submit-and-wait. */
+    static int lazy_tex = -1;
+    if (lazy_tex < 0) {
+        const char* e = getenv("PS3RECOMP_VKB_LAZY_TEXTURE_RELEASE");
+        const char* w = getenv("PS3RECOMP_VKB_EAGER_WRITEBACK");
+        lazy_tex = e && !strcmp(e, "1") && !(w && !strcmp(w, "1"));
+    }
+    /* Pending dirty colour and depth are left for the next full completion,
+     * which handles them the same way (development policy keeps both on the
+     * GPU). */
+    if (reason == 1u && lazy_tex && !B.strict && B.policy == RSX_VKB_POLICY_DEVELOPMENT_GPU_DEPTH &&
+        !B.draw_fault) {
+        B.st.prefix_completions++;
+        if (s_perf > 0) P.lazy_n++;
+        return 0;
+    }
     B.st.prefix_completions++;
     const uint64_t perf_t0 = s_perf > 0 ? perf_now() : 0;
     rsx_draw_engine_flush();
-    if (perf_t0) { P.prefix_n++; P.flush_ns += perf_now() - perf_t0; }
+    if (perf_t0) { P.prefix_n++; P.flush_ns += perf_now() - perf_t0; if (reason < 4) P.why[reason]++; }
     int bad = 0;
     check_draws();
     /* A known unsupported representation must never receive speculative

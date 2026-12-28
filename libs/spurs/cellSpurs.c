@@ -4475,6 +4475,115 @@ static void jc_note_request(u32 jc_ea, int request)
     s_jobchains[slot].request_spus = (u8)request;
 }
 
+/* Job-chain host threads. A chain run used to be one new host thread. Tokyo
+ * Jungle restarts a parked chain ~28 times a frame through a JobGuard and
+ * waits for its one small job each time: the thread start alone took ~80 us of
+ * a ~180 us round trip on a desktop. Finished workers now wait here for the
+ * next run. A run never waits for another one: a new thread starts whenever
+ * more runs are queued than workers wait, so the concurrency is as before.
+ * One waiting worker polls for TJ_JC_POOL_SPIN_US (default 50) before it
+ * sleeps. Opt-in (TJ_JC_POOL=1): it shortened those waits on a desktop but not
+ * on a Steam Deck (154 against 144 us, 3 runs each). Unset: a thread per run. */
+static struct {
+    SRWLOCK            lock;             /* static zero == SRWLOCK_INIT */
+    CONDITION_VARIABLE work;             /* static zero == CONDITION_VARIABLE_INIT */
+    int                queue[MAX_JOBCHAINS * 2];
+    unsigned           head, count;      /* under lock */
+    volatile LONG      queued;           /* mirrors count, for the poll */
+    int                waiting;          /* workers ready to take a run */
+    int                polling;          /* one of them polls, awake */
+    int                threads;
+} s_jc_pool;
+
+static int jc_pool_setting(int spin)
+{
+    static int on = -1, spin_us;
+    if (on < 0) {
+        const char* v = getenv("TJ_JC_POOL_SPIN_US");
+        int n = v && *v ? atoi(v) : 50;
+        spin_us = n < 0 ? 0 : n > 2000 ? 2000 : n;
+        v = getenv("TJ_JC_POOL");
+        on = v && strcmp(v, "1") == 0;
+    }
+    return spin ? spin_us : on;
+}
+
+static DWORD WINAPI jc_pool_thread(LPVOID p)
+{
+    (void)p;
+    LARGE_INTEGER freq, begin, now;
+    QueryPerformanceFrequency(&freq);
+    const LONGLONG spin = freq.QuadPart * jc_pool_setting(1) / 1000000;
+    for (;;) {
+        AcquireSRWLockExclusive(&s_jc_pool.lock);
+        s_jc_pool.waiting++;
+        if (!s_jc_pool.count && !s_jc_pool.polling && spin > 0) {
+            s_jc_pool.polling = 1;
+            ReleaseSRWLockExclusive(&s_jc_pool.lock);
+            QueryPerformanceCounter(&begin);
+            do {
+                for (int i = 0; i < 16 && !s_jc_pool.queued; i++) YieldProcessor();
+                QueryPerformanceCounter(&now);
+            } while (!s_jc_pool.queued && now.QuadPart - begin.QuadPart < spin);
+            AcquireSRWLockExclusive(&s_jc_pool.lock);
+            s_jc_pool.polling = 0;
+        }
+        while (!s_jc_pool.count)
+            SleepConditionVariableSRW(&s_jc_pool.work, &s_jc_pool.lock, INFINITE, 0);
+        const int slot = s_jc_pool.queue[s_jc_pool.head];
+        s_jc_pool.head = (s_jc_pool.head + 1u) % (MAX_JOBCHAINS * 2);
+        s_jc_pool.queued = (LONG)--s_jc_pool.count;
+        s_jc_pool.waiting--;
+        ReleaseSRWLockExclusive(&s_jc_pool.lock);
+        jc_thread((LPVOID)(intptr_t)slot);
+    }
+}
+
+static DWORD WINAPI jc_pool_first(LPVOID p)
+{
+    jc_thread(p);
+    return jc_pool_thread(NULL);
+}
+
+/* Start one worker run for `slot`; 0 when no host thread could be had. */
+static int jc_start_worker(int slot)
+{
+    HANDLE th;
+    if (jc_pool_setting(0)) {
+        int spawn, wake, threads;
+        AcquireSRWLockExclusive(&s_jc_pool.lock);
+        if (s_jc_pool.count < MAX_JOBCHAINS * 2 &&
+            (int)s_jc_pool.count < s_jc_pool.waiting) {
+            s_jc_pool.queue[(s_jc_pool.head + s_jc_pool.count) % (MAX_JOBCHAINS * 2)] = slot;
+            s_jc_pool.queued = (LONG)++s_jc_pool.count;
+            /* The polling worker takes the first run without a wake-up. */
+            wake = !(s_jc_pool.polling && s_jc_pool.count == 1);
+            ReleaseSRWLockExclusive(&s_jc_pool.lock);
+            if (wake) WakeConditionVariable(&s_jc_pool.work);
+            return 1;
+        }
+        spawn = s_jc_pool.threads < MAX_JOBCHAINS * 2;
+        if (spawn) s_jc_pool.threads++;
+        threads = s_jc_pool.threads;
+        ReleaseSRWLockExclusive(&s_jc_pool.lock);
+        if (spawn) {
+            /* The new worker runs this slot first, then joins the pool. */
+            th = CreateThread(NULL, 1u << 20, jc_pool_first, (LPVOID)(intptr_t)slot, 0, NULL);
+            if (th) {
+                CloseHandle(th);
+                fprintf(stderr, "[tj-jc-pool] worker threads: %d\n", threads);
+                return 1;
+            }
+            AcquireSRWLockExclusive(&s_jc_pool.lock);
+            s_jc_pool.threads--;
+            ReleaseSRWLockExclusive(&s_jc_pool.lock);
+        }
+    }
+    th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)slot, 0, NULL);
+    if (th) CloseHandle(th);
+    return th != NULL;
+}
+
 static s32 jc_run_chain(u64 jc_ea);
 
 /* cellSpursRunJobChain -- start job chain execution (async, like the real one). */
@@ -4558,11 +4667,9 @@ static s32 jc_run_chain(u64 jc_ea)
         if (start_worker) {
             if (perf) tj_jobchain_perf_lock();
             _InterlockedIncrement(&s_jobchains[i].worker_count);
-            HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
-            if (th) {
+            if (jc_start_worker(i)) {
                 tj_late_eventflag_trace_note_jobchain_thread_result((u32)jc_ea, 1);
                 if (perf) tj_jobchain_perf_add(&s_jobchains[i].perf_threads, 1);
-                CloseHandle(th);
             }
             else {
                 tj_late_eventflag_trace_note_jobchain_thread_result((u32)jc_ea, 0);

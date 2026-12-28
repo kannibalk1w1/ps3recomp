@@ -53,6 +53,9 @@ static int tj_env_lbp_job_dump(void){ static int c = -1; if (c < 0) c = getenv("
 
 extern uint8_t* vm_base;
 extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+#ifdef PS3RECOMP_SPU_VERIFY
+#include "spu_verify.h"
+#endif
 #ifdef _WIN32
 extern void tj_spu_pc_hist_job_complete(int image_id);
 extern void tj_spu_pc_time_job_begin(int image_id);
@@ -887,7 +890,11 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         ctx->image_id = -1; /* pure interpreter: do not rejoin this image's lift */
         spu_interp_run(ctx, 0);
     } else {
+#ifdef PS3RECOMP_SPU_VERIFY
+        spu_verify_run(entry, ctx, job_ea);
+#else
         spu_run_with_halt(entry, ctx);
+#endif
     }
     spurs_job_lane_release(&lane);
 #ifdef _WIN32

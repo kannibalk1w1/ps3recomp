@@ -1091,9 +1091,15 @@ static int channel_is_mfc(uint32_t ch)
 /* ===========================================================================
  * Channel write
  * ===========================================================================*/
+#ifdef PS3RECOMP_SPU_VERIFY
+#include "spu_verify.h"
+#endif
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
+#ifdef PS3RECOMP_SPU_VERIFY
+    if (g_spu_verify && !spu_verify_enter_wrch(ctx, channel, value)) return;
+#endif
 
     if (channel_is_mfc(channel)) {
         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
@@ -1554,7 +1560,20 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
 /* ===========================================================================
  * Channel read (returns value in the preferred word slot)
  * ===========================================================================*/
+#ifdef PS3RECOMP_SPU_VERIFY
+static u128 spu_rdch_live(spu_context* ctx, uint32_t channel);
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
+{
+    u128 v;
+    if (g_spu_verify && spu_verify_replay_read(SPU_VERIFY_RDCH, channel, &v)) return v;
+    v = spu_rdch_live(ctx, channel);
+    if (g_spu_verify) spu_verify_record_read(SPU_VERIFY_RDCH, channel, v);
+    return v;
+}
+static u128 spu_rdch_live(spu_context* ctx, uint32_t channel)
+#else
+u128 spu_rdch(spu_context* ctx, uint32_t channel)
+#endif
 {
     /* Block (never fabricate) on an empty producer-fed read channel (opt-in
      * YZ_CH_BLOCK). RdEventStat now has a producer (the MFC tag-status event
@@ -1636,7 +1655,20 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
 /* ===========================================================================
  * Channel count (rchcnt) -- how many entries can be read/written right now
  * ===========================================================================*/
+#ifdef PS3RECOMP_SPU_VERIFY
+static uint32_t spu_rchcnt_live(spu_context* ctx, uint32_t channel);
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+{
+    u128 v;
+    if (g_spu_verify && spu_verify_replay_read(SPU_VERIFY_RCHCNT, channel, &v)) return v._u32[0];
+    v = spu_make_preferred_u32(spu_rchcnt_live(ctx, channel));
+    if (g_spu_verify) spu_verify_record_read(SPU_VERIFY_RCHCNT, channel, v);
+    return v._u32[0];
+}
+static uint32_t spu_rchcnt_live(spu_context* ctx, uint32_t channel)
+#else
+uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+#endif
 {
     { static int s_t = -1; if (s_t < 0) s_t = getenv("YDKJ_POLLTRACE") ? 1 : 0;
       if (s_t) { static uint64_t s_cnt[8] = {0}; static uint64_t s_total = 0;
@@ -1731,6 +1763,15 @@ spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-p
 {
     /* Match the context's active image; image_id 0 (context or entry) matches
      * any, for back-compat with single-image contexts. */
+#ifdef PS3RECOMP_SPU_VERIFY
+    /* The replay side runs the lifted original: it was registered last. */
+    if (g_spu_verify && g_spu_verify->replay) {
+        spu_fn last = NULL;
+        for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1])
+            if (s_registry[n - 1].addr == addr && s_registry[n - 1].image_id == image_id) last = s_registry[n - 1].fn;
+        return last;
+    }
+#endif
     for (uint32_t n = s_hash_head[spu_fn_hash(addr)]; n; n = s_hash_next[n - 1]) {
         const spu_reg_entry* e = &s_registry[n - 1];
         if (e->addr == addr &&

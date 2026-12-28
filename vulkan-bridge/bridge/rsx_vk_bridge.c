@@ -141,7 +141,8 @@ static struct {
     uint64_t t0, last_print, frames;
     uint64_t prefix_n, prefix_ns, flush_ns, readback_n, readback_ns;
     uint64_t gread_n, gread_ns, gwrote_n, gwrote_ns, present_ns, depth_to_guest_n, depth_obs_n, readback_bytes, gcopy_n;
-    uint64_t lazy_n; /* texture-read releases published without a GPU wait */
+    uint64_t lazy_n;  /* texture-read releases published without a GPU wait */
+    uint64_t kicks0;  /* backend kick count at the start of this window */
     uint64_t why[4]; /* prefix completions by reason: other(reference/interrupt), texture label, release, acquire */
 } P;
 static uint64_t perf_now(void)
@@ -152,6 +153,8 @@ static void perf_observer(uint32_t op, uint32_t loc, uint32_t off, uint64_t span
     if (op == VKB_OBS_DEPTH_TO_GUEST) P.depth_to_guest_n++;
     else if (op == VKB_OBS_DEPTH_SNAPSHOT || op == VKB_OBS_DEPTH_AS_COLOUR) P.depth_obs_n++;
 }
+unsigned long long rsx_vulkan_backend_kick(void);   /* engine bundle; no-op unless PS3RECOMP_VK_KICK=1 */
+unsigned long long rsx_vulkan_backend_kicks(void);
 static void perf_frame(void)
 {
     uint64_t now = perf_now();
@@ -161,13 +164,15 @@ static void perf_frame(void)
     if (now - P.last_print < 2000000000ull) return;
     double f = P.frames ? (double)P.frames : 1.0, ms = 1e-6;
     fprintf(stderr, "[vkb-perf] fps=%.1f per-frame: prefix=%.1f(%.2fms, flush %.2fms) readback=%.1f(%.2fms) "
-            "readMB=%.1f gread=%.1f(%.2fms) gwrote=%.1f(%.2fms) gcopy=%.1f depth_to_guest=%.1f depth_gpu=%.1f present=%.2fms why=o%.1f/t%.1f/r%.1f/a%.1f lazy=%.1f\n",
+            "readMB=%.1f gread=%.1f(%.2fms) gwrote=%.1f(%.2fms) gcopy=%.1f depth_to_guest=%.1f depth_gpu=%.1f present=%.2fms why=o%.1f/t%.1f/r%.1f/a%.1f lazy=%.1f kick=%.1f\n",
             P.frames / ((now - P.last_print) / 1e9),
             P.prefix_n / f, P.prefix_ns * ms / f, P.flush_ns * ms / f, P.readback_n / f, P.readback_ns * ms / f,
             P.readback_bytes / f / 1e6, P.gread_n / f, P.gread_ns * ms / f, P.gwrote_n / f, P.gwrote_ns * ms / f, P.gcopy_n / f,
             P.depth_to_guest_n / f, P.depth_obs_n / f, P.present_ns * ms / f,
-            P.why[0] / f, P.why[1] / f, P.why[2] / f, P.why[3] / f, P.lazy_n / f);
+            P.why[0] / f, P.why[1] / f, P.why[2] / f, P.why[3] / f, P.lazy_n / f,
+            (double)(rsx_vulkan_backend_kicks() - P.kicks0) / f);
     uint64_t t0 = P.t0; memset(&P, 0, sizeof P); P.t0 = t0; P.last_print = now;
+    P.kicks0 = rsx_vulkan_backend_kicks();
 }
 
 /* ---- patched runtime (libps3recomp_runtime.a / host) ------------------- */
@@ -610,6 +615,9 @@ int rsx_vkb_complete_prefix(uint32_t reason)
         !B.draw_fault) {
         B.st.prefix_completions++;
         if (s_perf > 0) P.lazy_n++;
+        /* Without the wait the GPU would only see this work at the next
+         * full completion; with PS3RECOMP_VK_KICK=1 it gets it now. */
+        rsx_vulkan_backend_kick();
         return 0;
     }
     B.st.prefix_completions++;

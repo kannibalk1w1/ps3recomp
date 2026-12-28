@@ -42,6 +42,7 @@ patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-depth-sample.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-scale-box.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-gpu-copy.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-texture-hook.patch"
+patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-gpu-kick.patch"
 CC="${CC:-clang}"; CXX="${CXX:-clang++}"
 INC=(-I"$U/include" -I"$V" -I"$HERE/../bridge" -I"$U/runtime/spu" -I"$VKH/include" -isystem /usr/include/SDL2)
 DEF=(-DGLSLANG_IS_SHARED_LIBRARY=1 -DPS3RECOMP_RSX_VULKAN -D_GNU_SOURCE -DPS3RECOMP_HAVE_SPIRV_TRANSLATION=1)
@@ -89,6 +90,6 @@ nm -g --defined-only "$OUT/rsx_vk_engine_bundle.o" | awk '{print $3}' | sort -u 
   "$CC" --version | head -1
   "$CXX" --version | head -1
   ld --version | head -1
-  sha256sum "$HERE/../patches/upstream-bridge-evidence.patch" "$HERE/../patches/upstream-logical-observer.patch" "$HERE/../patches/upstream-render-parity.patch" "$HERE/../patches/upstream-feedback-blend.patch" "$HERE/../patches/upstream-clip-origin.patch" "$HERE/../patches/upstream-transfer-blend.patch" "$HERE/../patches/upstream-post-aa.patch" "$HERE/../patches/upstream-render-scale.patch" "$HERE/../patches/upstream-depth-sample.patch" "$HERE/../patches/upstream-scale-box.patch" "$HERE/../patches/upstream-gpu-copy.patch" "$HERE/../patches/upstream-texture-hook.patch" "$HERE/../bridge/rsx_vk_post_aa.spv.h" "$HERE/../bridge/rsx_vk_depth_argb.spv.h" "$HERE/../bridge/rsx_vk_box_down.spv.h" "$HERE/../bridge/rsx_vk_engine_observer.h" "$HERE/exports.txt" "$HERE/redefine.txt" "$OUT/rsx_vk_engine_bundle.o"
+  sha256sum "$HERE/../patches/upstream-bridge-evidence.patch" "$HERE/../patches/upstream-logical-observer.patch" "$HERE/../patches/upstream-render-parity.patch" "$HERE/../patches/upstream-feedback-blend.patch" "$HERE/../patches/upstream-clip-origin.patch" "$HERE/../patches/upstream-transfer-blend.patch" "$HERE/../patches/upstream-post-aa.patch" "$HERE/../patches/upstream-render-scale.patch" "$HERE/../patches/upstream-depth-sample.patch" "$HERE/../patches/upstream-scale-box.patch" "$HERE/../patches/upstream-gpu-copy.patch" "$HERE/../patches/upstream-texture-hook.patch" "$HERE/../patches/upstream-gpu-kick.patch" "$HERE/../bridge/rsx_vk_post_aa.spv.h" "$HERE/../bridge/rsx_vk_depth_argb.spv.h" "$HERE/../bridge/rsx_vk_box_down.spv.h" "$HERE/../bridge/rsx_vk_engine_observer.h" "$HERE/exports.txt" "$HERE/redefine.txt" "$OUT/rsx_vk_engine_bundle.o"
 } > "$OUT/manifest.txt"
 echo "bundle: $(wc -l < "$OUT/exported.txt") exported, $(wc -l < "$OUT/undefined.txt") undefined"

@@ -180,7 +180,7 @@ int sceNpTrophyHostReady(void)
 u64 sceNpTrophyHostUnlockTime(int id)
 {
     if (id < 0 || id >= SCE_NP_TROPHY_MAX_NUM_TROPHIES) return 0;
-    for (int i = 0; i < SCE_NP_TROPHY_MAX_CONTEXTS; i++)
+    for (int i = 1; i <= SCE_NP_TROPHY_MAX_CONTEXTS; i++)
         if (s_contexts[i].in_use && s_contexts[i].registered)
             return !s_contexts[i].unlocked[id] ? 0 :
                    s_contexts[i].unlock_time[id] ? s_contexts[i].unlock_time[id] : 1;

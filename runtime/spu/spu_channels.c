@@ -179,6 +179,25 @@ void spu_stop(spu_context* ctx)
 
 /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
  * (via spu_halt), 0 if it returned normally. */
+/* SPU single precision treats denormal operands as zero and flushes denormal
+ * results to zero; the host's flush modes do the same. Left off, every denormal
+ * costs an x86 core a microcode assist of 100+ cycles. Set only around lifted
+ * SPU code: PPU doubles keep their denormals. PS3RECOMP_SPU_FLUSH_DENORMALS=0
+ * restores the old behaviour. */
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#define SPU_MXCSR_FLUSH 0x8040u   /* flush-to-zero | denormals-are-zero */
+static int spu_flush_denormals(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("PS3RECOMP_SPU_FLUSH_DENORMALS");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+#endif
+
 int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
 {
     int halted = 0;
@@ -203,6 +222,10 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
                     (void*)entry);
             fflush(stderr); }
     }
+#ifdef SPU_MXCSR_FLUSH
+    const unsigned host_mxcsr = _mm_getcsr();
+    if (spu_flush_denormals()) _mm_setcsr(host_mxcsr | SPU_MXCSR_FLUSH);
+#endif
     s_spu_halt_armed = 1;
     g_spu_trampoline_fn = 0;                        /* no stale transfer pending */
     /* Lockstep gate (env YZ_SPU_LOCKSTEP, default off): join the round-robin
@@ -222,6 +245,9 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         entry(ctx);
         SPU_DRAIN(ctx);
     }
+#ifdef SPU_MXCSR_FLUSH
+    _mm_setcsr(host_mxcsr);        /* also after a halt's longjmp */
+#endif
     yz_lockstep_unregister(ctx);   /* leave the ring; hand the token onward */
     s_spu_halt_armed = 0;
     return halted;

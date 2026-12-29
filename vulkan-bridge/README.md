@@ -49,7 +49,9 @@ Requirements:
 - `PS3RECOMP_VKB_POLICY=development-gpu-depth`: the GPU-owned policy the port plays with. Draws, depth and copies stay
   on the GPU.
 - `PS3RECOMP_VK_RENDER_SCALE=2..4`: render scale.
-- `PS3RECOMP_VK_POST_AA=fxaa`: host FXAA.
+- `PS3RECOMP_VK_POST_AA=fxaa`: host FXAA, on the world only.
+- `PS3RECOMP_VK_UI_SCALE=0..4`: the UI is drawn on a layer of its own at this scale, over the finished world. Unset, it
+  follows the window; 0 draws it with the world. `PS3RECOMP_VK_UI_SHARPEN=0`: no sharpened copies of UI pictures.
 - Kill switches: `PS3RECOMP_VK_DEPTH_AS_COLOR=0` and `PS3RECOMP_VK_GPU_COPY=0`.
 - `TJ_VKB_PERF=1`: per-second profile.
 - `RSX_ENGINE_COHERENCE_LOG=N`: guest/GPU coherence log.

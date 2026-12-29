@@ -1,0 +1,682 @@
+--- a/rsx_vulkan_backend.c
++++ b/rsx_vulkan_backend.c
+@@ -529,6 +529,7 @@
+ #include "rsx_vk_post_aa.spv.h"
+ #include "rsx_vk_depth_argb.spv.h"
+ #include "rsx_vk_box_down.spv.h"
++#include "rsx_vk_sharp_up.spv.h"
+ static struct {
+     int on;
+     vk_image img;
+@@ -552,6 +553,23 @@
+ static vk_image s_hi;
+ static struct { vk_image im; u32 w, h, x, y; } s_ov;   /* host overlay */
+ static u32 s_hi_w, s_hi_h;
++/* Sharp UI layer (vk_ui_start). `surface` is the colour target the layer stands
++ * in for: its newest contents are in the layer until vk_ui_resolve. */
++static struct {
++    u32 handle;                      /* the layer, an engine object of its own; 0: off */
++    u32 surface;
++    u32 scale, wanted;               /* of the layer; what it was set up for */
++    u32 shown[4];                    /* targets that were flipped: only those get a layer */
++    vk_image src;                    /* what the anti-aliasing reads */
++    unsigned long long starts, resolves, presents, late, draws, sharpened;
++    int drawing;                     /* the draw being recorded goes to the layer */
++} s_ui;
++static void vk_sharp_drop(u32 texture, int uploaded);
++static VkImageView vk_sharp_view(u32 texture);
++static u32 s_ui_auto = 1;            /* the scale the window asks for */
++static VkImageView vk_ui_view(void);
++static u32 vk_ui_scale_wanted(void);
++static u32 vk_disp_scale(void) { return s_ui.handle && s_ui.scale > s_rs ? s_ui.scale : s_rs; }
+ static VkImage vk_disp_img(void) { return s_hi.img ? s_hi.img : s_vk.color.img; }
+ static VkImageView vk_disp_view(void) { return s_hi.img ? s_hi.view : s_vk.color.view; }
+ static u32 vk_disp_w(void) { return s_hi.img ? s_hi_w : s_vk.width; }
+@@ -598,7 +616,10 @@
+     VkShaderModuleCreateInfo mci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                      .codeSize = sizeof rsx_vk_post_aa_spv, .pCode = rsx_vk_post_aa_spv };
+     VkShaderModule mod = VK_NULL_HANDLE;
+-    if (vk_create_image(&s_paa.img, VK_FORMAT_R8G8B8A8_UNORM, vk_disp_w(), vk_disp_h(),
++    /* With a UI layer it runs over the world only: layer source -> layer, or
++     * -> s_paa.img when the layer is larger. */
++    const u32 pw = s_ui.handle ? s_vk.width * s_rs : vk_disp_w(), ph = s_ui.handle ? s_vk.height * s_rs : vk_disp_h();
++    if (vk_create_image(&s_paa.img, VK_FORMAT_R8G8B8A8_UNORM, pw, ph,
+                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) ||
+         pvkCreateSampler(s_vk.device, &sci, NULL, &s_paa.smp) != VK_SUCCESS ||
+@@ -621,8 +642,9 @@
+     VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                        .descriptorPool = s_paa.pool, .descriptorSetCount = 1, .pSetLayouts = &s_paa.dsl };
+     if (pvkAllocateDescriptorSets(s_vk.device, &ai, &s_paa.set) != VK_SUCCESS) goto fail;
+-    VkDescriptorImageInfo src = { s_paa.smp, vk_disp_view(), VK_IMAGE_LAYOUT_GENERAL };
+-    VkDescriptorImageInfo dst = { VK_NULL_HANDLE, s_paa.img.view, VK_IMAGE_LAYOUT_GENERAL };
++    VkDescriptorImageInfo src = { s_paa.smp, s_ui.handle ? s_ui.src.view : vk_disp_view(), VK_IMAGE_LAYOUT_GENERAL };
++    VkDescriptorImageInfo dst = { VK_NULL_HANDLE, s_ui.handle && s_ui.scale == s_rs ? vk_ui_view() : s_paa.img.view,
++                                  VK_IMAGE_LAYOUT_GENERAL };
+     VkWriteDescriptorSet w[2] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_paa.set, .dstBinding = 0,
+           .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &src },
+@@ -631,7 +653,8 @@
+     };
+     pvkUpdateDescriptorSets(s_vk.device, 2, w, 0, NULL);
+     s_paa.on = 1;
+-    VK_LOG("post-process anti-aliasing: fxaa on the %ux%u display image\n", vk_disp_w(), vk_disp_h());
++    VK_LOG("post-process anti-aliasing: fxaa on the %ux%u %s\n", pw, ph,
++           s_ui.handle ? "world, before the UI" : "display image");
+     return;
+ fail:
+     if (mod) pvkDestroyShaderModule(s_vk.device, mod, NULL);
+@@ -644,7 +667,7 @@
+                                 VkImageLayout old_layout);
+ static void vk_post_aa_record(VkCommandBuffer cb)
+ {
+-    if (!s_paa.on) return;
++    if (!s_paa.on || s_ui.handle) return;
+     vk_barrier_image_on(cb, vk_disp_img(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     vk_barrier_image_on(cb, s_paa.img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+     pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_paa.pipe);
+@@ -2458,6 +2481,13 @@
+         VK_CHECK(pvkCreateSemaphore(s_vk.device, &semi, NULL, &s_vk.sc_done[i]), "vkCreateSemaphore");
+ 
+     s_vk.sc_extent = ext;
++    {   /* the UI scale that gives this window at least its own pixels; near the guest size, 1 */
++        const u32 a = (ext.width + s_vk.width / 4u) / s_vk.width, b = (ext.height + s_vk.height / 4u) / s_vk.height;
++        const u32 whole = ext.width * 4u <= s_vk.width * 5u || ext.height * 4u <= s_vk.height * 5u;
++        const u32 up = (a < b ? a : b) * s_vk.width * 10u < ext.width * 9u ? 1u : 0u;
++        const u32 want = whole ? 1u : (a < b ? a : b) + up;
++        s_ui_auto = want < 1u ? 1u : want > 3u ? 3u : want;
++    }
+     s_vk.sc_count = n;
+     VK_LOG("window swapchain %ux%u, %u images, format %d\n", ext.width, ext.height, n, (int)fmt.format);
+     return 0;
+@@ -2958,9 +2988,11 @@
+     return 0;
+ }
+ 
++static void vk_ui_resolve(void);
+ static vk_eng_obj* vk_eng_get(u32 handle, int kind)
+ {
+     if (!handle || handle >= VK_ENG_MAX_OBJ) return NULL;
++    if (handle == s_ui.surface) vk_ui_resolve();   /* whoever asks sees the UI too */
+     vk_eng_obj* o = &s_eobj[handle];
+     return (o->kind == kind) ? o : NULL;
+ }
+@@ -3070,7 +3102,9 @@
+ static int vk_eng_init(void* user, u32 width, u32 height)
+ {
+     (void)user; (void)width; (void)height;
++    const vk_eng_obj layer = s_eobj[s_ui.handle];     /* made with the display, before the engine */
+     memset(s_eobj, 0, sizeof s_eobj);
++    if (s_ui.handle) s_eobj[s_ui.handle] = layer;
+     memset(&s_eng_bound, 0, sizeof s_eng_bound);
+     if (!s_vk.device) return -1;
+     if (rsx_present_thread_requested()) vk_pt_start();
+@@ -3083,6 +3117,9 @@
+ {
+     (void)user;
+     if (!handle || handle >= VK_ENG_MAX_OBJ || s_eobj[handle].kind == VK_ENG_FREE) return;
++    vk_sharp_drop(handle, 0);
++    if (handle == s_ui.surface) s_ui.surface = 0;
++    for (u32 i = 0; i < 4; i++) if (s_ui.shown[i] == handle) s_ui.shown[i] = 0;
+     if (s_eobj[handle].kind == VK_ENG_COLOR)
+         for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+             if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) {
+@@ -3145,9 +3182,11 @@
+ 
+ static void vk_eng_snapshot_pool_drain(void);
+ 
++static void vk_ui_shutdown(void);
+ static void vk_eng_shutdown(void* user)
+ {
+     vk_pt_stop();   /* joins the show thread before anything it uses goes */
++    vk_ui_shutdown();
+     vk_eng2_shutdown(user);
+     for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) vk_eng_release(user, i);
+     vk_eng_snapshot_pool_drain();
+@@ -3308,6 +3347,7 @@
+                       ((u32)(rgba[0] * 255.0f + 0.5f) << 16) |
+                       ((u32)(rgba[1] * 255.0f + 0.5f) <<  8) |
+                        (u32)(rgba[2] * 255.0f + 0.5f);
++    if (surface == s_ui.surface) s_ui.surface = 0;      /* all of it goes: nothing to keep */
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o) return;
+     const int batched = vk_eb_active();
+@@ -3695,10 +3735,12 @@
+ 
+ /* The named surface becomes the frame: blit it onto the display image, then
+  * the existing present does the readback, the PPM dump and the window. */
++static u32 vk_ui_present(u32 surface);
+ static void vk_eng_present(void* user, u32 surface)
+ {
+     (void)user;
+     if (!s_vk.device) return;
++    surface = vk_ui_present(surface);
+     if (s_vpt.pt) {   /* present thread: stage the surface and return (above) */
+         if (s_eb_pending) vk_eng_flush();
+         (void)rsx_present_thread_submit(s_vpt.pt, surface);
+@@ -3732,7 +3774,7 @@
+                 vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+                 pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_box.pipe);
+                 pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_box.pl, 0, 1, &s_box.set, 0, NULL);
+-                const int32_t pc[3] = { (int32_t)s_vk.width, (int32_t)s_vk.height, (int32_t)s_rs };
++                const int32_t pc[3] = { (int32_t)s_vk.width, (int32_t)s_vk.height, (int32_t)vk_disp_scale() };
+                 pvkCmdPushConstants(cb, s_box.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+                 pvkCmdDispatch(cb, (s_vk.width + 7u) / 8u, (s_vk.height + 7u) / 8u, 1);
+                 vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+@@ -3884,6 +3926,7 @@
+ {
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
++    vk_sharp_drop(texture, 1);
+     if (!o || !src || !row_bytes || !rows || face >= (o->cube ? 6u : 1u) || mip >= o->mips) return;
+     /* A BC row is a row of 4x4 blocks; the engine's `rows` already counts them. */
+     const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
+@@ -5078,6 +5121,7 @@
+     const vk_eng_obj* o = &s_eobj[handle];
+     if (o->kind != VK_ENG_TEXTURE && o->kind != VK_ENG_COLOR && o->kind != VK_ENG_VIEW)
+         return VK_NULL_HANDLE;
++    if (s_ui.drawing && !want_cube && vk_sharp_view(handle)) return vk_sharp_view(handle);
+     return ((int)o->cube == want_cube) ? o->im.view : VK_NULL_HANDLE;
+ }
+ 
+@@ -5361,10 +5405,386 @@
+     return 0;
+ }
+ 
++/* ---- sharp UI layer ---------------------------------------------------------
++ * Tokyo Jungle draws a frame's world and its effects into the target it flips,
++ * then the UI over them: blended, without a depth test or depth writes. The
++ * first such draw moves the frame to a layer of its own: the world goes through
++ * the host anti-aliasing (which used to run over the finished frame and smear
++ * text), is scaled up to the layer, and the UI is drawn on it at the layer's
++ * scale. The present shows the layer.
++ *
++ * The engine knows nothing of it. Whatever else reads or draws into the target
++ * goes through vk_eng_get or vk_ui_route, which copy the layer back first, so a
++ * title that does not draw in that order is still drawn right.
++ *
++ * PS3RECOMP_VK_UI_STATS=1 logs what it does every 600 frames.
++ * PS3RECOMP_VK_UI_SCALE: 1 to 4, or 0 for no layer; unset follows the window. */
++static u32 vk_ui_scale_wanted(void)
++{
++    static int set = -2;
++    if (set == -2) {
++        const char* e = getenv("PS3RECOMP_VK_UI_SCALE");
++        set = e && *e ? atoi(e) : -1;
++        if (set > 4) set = 4;
++        const char* t = getenv("PS3RECOMP_RSX_PRESENT_THREAD");     /* shows the target itself */
++        if (t && t[0] == '1') set = 0;
++    }
++    return set >= 0 ? (u32)set : s_ui_auto;
++}
++
++/* ---- sharp UI pictures ------------------------------------------------------
++ * Text and icons are pictures made for 1280x720, so a larger layer alone only
++ * stretches them. When a draw on a larger layer samples one, a copy of twice
++ * the size with clean edges is made on the GPU (rsx_vk_sharp_up.comp) and
++ * sampled in its place from then on. A picture that keeps changing (a movie)
++ * is left alone, and copies not used for a while make room for new ones. PS3RECOMP_VK_UI_SHARPEN=0 turns the copies off. */
++#define VK_SHARP_SETS 64
++#define VK_SHARP_MAX_BYTES (256u << 20)
++static struct {
++    int tried, on;
++    VkDescriptorSetLayout dsl;
++    VkPipelineLayout pl;
++    VkPipeline pipe;
++    VkDescriptorPool pool;
++    VkDescriptorSet set[VK_SHARP_SETS];
++    u32 next;
++    u64 bytes;
++    struct { vk_image im; u8 good, changes; unsigned long long used; } tex[VK_ENG_MAX_OBJ];
++} s_sharp;
++
++static VkImageView vk_sharp_view(u32 t) { return s_sharp.tex[t].good ? s_sharp.tex[t].im.view : VK_NULL_HANDLE; }
++
++/* The texture was released, or its contents changed. */
++static void vk_sharp_drop(u32 t, int uploaded)
++{
++    if (!t || t >= VK_ENG_MAX_OBJ) return;
++    if (uploaded) {
++        if (s_sharp.tex[t].good && s_sharp.tex[t].changes < 255u) s_sharp.tex[t].changes++;
++        s_sharp.tex[t].good = 0;
++        return;
++    }
++    if (s_sharp.tex[t].im.img) {
++        s_sharp.bytes -= (u64)s_eobj[t].w * s_eobj[t].h * 16u;
++        vk_destroy_image(&s_sharp.tex[t].im);
++    }
++    memset(&s_sharp.tex[t], 0, sizeof s_sharp.tex[t]);
++}
++
++static void vk_sharp_shutdown(void)
++{
++    if (!s_vk.device) return;
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) vk_sharp_drop(i, 0);
++    if (s_sharp.pipe) pvkDestroyPipeline(s_vk.device, s_sharp.pipe, NULL);
++    if (s_sharp.pl)   pvkDestroyPipelineLayout(s_vk.device, s_sharp.pl, NULL);
++    if (s_sharp.pool) pvkDestroyDescriptorPool(s_vk.device, s_sharp.pool, NULL);
++    if (s_sharp.dsl)  pvkDestroyDescriptorSetLayout(s_vk.device, s_sharp.dsl, NULL);
++    memset(&s_sharp, 0, sizeof s_sharp);
++}
++
++static int vk_sharp_init(void)
++{
++    if (s_sharp.tried) return s_sharp.on;
++    s_sharp.tried = 1;
++    const char* e = getenv("PS3RECOMP_VK_UI_SHARPEN");
++    if (e && !strcmp(e, "0")) return 0;
++    VkDescriptorSetLayoutBinding bind[2] = {
++        { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
++        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
++    };
++    VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++                                            .bindingCount = 2, .pBindings = bind };
++    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
++    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHARP_SETS },
++                                   { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHARP_SETS } };
++    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++                                       .maxSets = VK_SHARP_SETS, .poolSizeCount = 2, .pPoolSizes = ps };
++    VkShaderModuleCreateInfo mci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++                                     .codeSize = sizeof rsx_vk_sharp_up_spv, .pCode = rsx_vk_sharp_up_spv };
++    VkShaderModule mod = VK_NULL_HANDLE;
++    if (pvkCreateDescriptorSetLayout(s_vk.device, &dci, NULL, &s_sharp.dsl) != VK_SUCCESS) goto fail;
++    VkPipelineLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++        .setLayoutCount = 1, .pSetLayouts = &s_sharp.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
++    if (pvkCreatePipelineLayout(s_vk.device, &lci, NULL, &s_sharp.pl) != VK_SUCCESS ||
++        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_sharp.pool) != VK_SUCCESS ||
++        pvkCreateShaderModule(s_vk.device, &mci, NULL, &mod) != VK_SUCCESS)
++        goto fail;
++    VkComputePipelineCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main" },
++        .layout = s_sharp.pl };
++    VkResult pr = pvkCreateComputePipelines(s_vk.device, VK_NULL_HANDLE, 1, &cpi, NULL, &s_sharp.pipe);
++    pvkDestroyShaderModule(s_vk.device, mod, NULL);
++    mod = VK_NULL_HANDLE;
++    if (pr != VK_SUCCESS) goto fail;
++    VkDescriptorSetLayout layouts[VK_SHARP_SETS];
++    for (u32 i = 0; i < VK_SHARP_SETS; i++) layouts[i] = s_sharp.dsl;
++    VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++                                       .descriptorPool = s_sharp.pool, .descriptorSetCount = VK_SHARP_SETS,
++                                       .pSetLayouts = layouts };
++    if (pvkAllocateDescriptorSets(s_vk.device, &ai, s_sharp.set) != VK_SUCCESS) goto fail;
++    s_sharp.on = 1;
++    return 1;
++fail:
++    if (mod) pvkDestroyShaderModule(s_vk.device, mod, NULL);
++    VK_LOG("sharp UI pictures: setup failed, they stay as they are\n");
++    vk_sharp_shutdown();
++    s_sharp.tried = 1;
++    return 0;
++}
++
++static int vk_ui_record_begin(void);
++static void vk_ui_record_end(int batch);
++static int vk_sharp_room(u64 bytes)
++{
++    while (s_sharp.bytes + bytes > VK_SHARP_MAX_BYTES) {
++        u32 oldest = 0;
++        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
++            if (s_sharp.tex[i].im.img && s_sharp.tex[i].used + 60u < s_ui.presents &&
++                (!oldest || s_sharp.tex[i].used < s_sharp.tex[oldest].used)) oldest = i;
++        if (!oldest) return 0;
++        vk_sharp_drop(oldest, 0);
++    }
++    return 1;
++}
++/* Before a draw on the layer is recorded: the copy of `t`, if it should have one. */
++static void vk_sharp_make(u32 t)
++{
++    if (!t || t >= VK_ENG_MAX_OBJ) return;
++    s_sharp.tex[t].used = s_ui.presents;
++    if (s_sharp.tex[t].good || s_sharp.tex[t].changes > 8u) return;
++    const vk_eng_obj* o = &s_eobj[t];
++    if (o->kind != VK_ENG_TEXTURE || o->cube || o->scale || o->mips > 1u || o->w < 8u || o->h < 8u ||
++        (u64)o->w * o->h > 2048u * 1024u ||          /* art finer than the frame already */
++        o->w * 2u > vk_max_dim() || o->h * 2u > vk_max_dim() || !vk_sharp_init())
++        return;
++    switch (o->fmt) {
++    case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM:
++    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: break;
++    default: return;
++    }
++    vk_image* const im = &s_sharp.tex[t].im;
++    const int fresh = !im->img;
++    if (fresh) {
++        const u64 bytes = (u64)o->w * o->h * 16u;
++        if (!vk_sharp_room(bytes) ||
++            vk_create_image(im, VK_FORMAT_R8G8B8A8_UNORM, o->w * 2u, o->h * 2u,
++                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
++            vk_destroy_image(im);
++            return;
++        }
++        s_sharp.bytes += bytes;
++    }
++    if (s_sharp.next == VK_SHARP_SETS) { if (s_eb_pending) vk_eng_flush(); s_sharp.next = 0; }
++    const VkDescriptorSet set = s_sharp.set[s_sharp.next++];
++    VkDescriptorImageInfo src = { s_vk.sampler, o->im.view, VK_IMAGE_LAYOUT_GENERAL };
++    VkDescriptorImageInfo dst = { VK_NULL_HANDLE, im->view, VK_IMAGE_LAYOUT_GENERAL };
++    VkWriteDescriptorSet w[2] = {
++        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
++          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &src },
++        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
++          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dst },
++    };
++    pvkUpdateDescriptorSets(s_vk.device, 2, w, 0, NULL);
++    const int batch = vk_ui_record_begin();
++    if (batch < 0) { vk_sharp_drop(t, 0); return; }
++    if (fresh) vk_barrier_image(im->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++    const int32_t size[2] = { (int32_t)o->w, (int32_t)o->h };
++    pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_sharp.pipe);
++    pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_sharp.pl, 0, 1, &set, 0, NULL);
++    pvkCmdPushConstants(s_vk.cmd, s_sharp.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof size, size);
++    pvkCmdDispatch(s_vk.cmd, (o->w * 2u + 7u) / 8u, (o->h * 2u + 7u) / 8u, 1);
++    vk_ui_record_end(batch);
++    s_sharp.tex[t].good = 1;
++    s_ui.sharpened++;
++}
++
++static VkImageView vk_ui_view(void) { return s_eobj[s_ui.handle].im.view; }
++
++/* Record in command order: 1 joined the open batch, 0 a submission of its own, -1 failed. */
++static int vk_ui_record_begin(void)
++{
++    const int batch = vk_eb_active();
++    if (!(batch && s_eb_pending) && vk_begin()) return -1;
++    vk_cmd_after_everything(s_vk.cmd);
++    return batch;
++}
++static void vk_ui_record_end(int batch)
++{
++    vk_cmd_after_everything(s_vk.cmd);
++    if (batch) vk_eb_recorded();
++    else vk_submit_and_wait();
++}
++static void vk_ui_blit(VkImage from, u32 S, VkImage to, u32 T)
++{
++    VkImageBlit b = {
++        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .srcOffsets = { { 0, 0, 0 }, { (int32_t)(s_vk.width * S), (int32_t)(s_vk.height * S), 1 } },
++        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .dstOffsets = { { 0, 0, 0 }, { (int32_t)(s_vk.width * T), (int32_t)(s_vk.height * T), 1 } },
++    };
++    pvkCmdBlitImage(s_vk.cmd, from, VK_IMAGE_LAYOUT_GENERAL, to, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
++                    S == T ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
++}
++
++static void vk_ui_resolve(void)
++{
++    const u32 surface = s_ui.surface;
++    s_ui.surface = 0;                               /* first: the calls below look objects up */
++    if (!surface || !s_ui.handle) return;
++    const int batch = vk_ui_record_begin();
++    if (batch < 0) return;
++    vk_ui_blit(s_eobj[s_ui.handle].im.img, s_ui.scale, s_eobj[surface].im.img, s_rs);
++    vk_ui_record_end(batch);
++    s_ui.resolves++;
++}
++
++static int vk_ui_fits(u32 surface)
++{
++    const vk_eng_obj* o = surface && surface < VK_ENG_MAX_OBJ ? &s_eobj[surface] : NULL;
++    return s_ui.handle && o && o->kind == VK_ENG_COLOR && !o->snapshot && surface != s_ui.handle &&
++           o->fmt == VK_FORMAT_R8G8B8A8_UNORM && o->w == s_vk.width && o->h == s_vk.height && vk_osc(o) == s_rs;
++}
++
++static int vk_ui_start(u32 surface)
++{
++    vk_ui_resolve();
++    const int batch = vk_ui_record_begin();
++    if (batch < 0) return 0;
++    const VkImage from = s_eobj[surface].im.img, layer = s_eobj[s_ui.handle].im.img;
++    if (s_paa.on) {
++        const u32 w = s_vk.width * s_rs, h = s_vk.height * s_rs;
++        vk_ui_blit(from, s_rs, s_ui.src.img, s_rs);
++        vk_cmd_after_everything(s_vk.cmd);
++        pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_paa.pipe);
++        pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_paa.pl, 0, 1, &s_paa.set, 0, NULL);
++        struct { float rcp[2]; int32_t size[2]; } pc = { { 1.0f / (float)w, 1.0f / (float)h }, { (int32_t)w, (int32_t)h } };
++        pvkCmdPushConstants(s_vk.cmd, s_paa.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
++        pvkCmdDispatch(s_vk.cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
++        if (s_ui.scale != s_rs) {
++            vk_cmd_after_everything(s_vk.cmd);
++            vk_ui_blit(s_paa.img.img, s_rs, layer, s_ui.scale);
++        }
++    } else vk_ui_blit(from, s_rs, layer, s_ui.scale);
++    vk_ui_record_end(batch);
++    s_ui.surface = surface;
++    s_ui.starts++;
++    return 1;
++}
++
++/* The target the next draw really goes to. */
++static u32 vk_ui_route(void)
++{
++    const u32 rt = s_eng_bound.rt[0];
++    if (!s_e2.pipeline) return rt;
++    const vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
++    int flat = P->used && s_eng_bound.nrt == 1 && !P->rs.depth_test && !P->rs.stencil_enable &&
++               !P->rs.depth_bounds_test && (!P->wpos_hlsl || s_ui.scale == s_rs);
++    for (u32 m = s_e2.tex_mask, u = 0; m && u < RSX_MAX_TEXTURES; u++, m >>= 1) {
++        if (!(m & 1u)) continue;
++        u32 t = s_e2.tex[u];
++        if (t && t < VK_ENG_MAX_OBJ && s_eobj[t].kind == VK_ENG_VIEW) t = s_eobj[t].surface;
++        if (t && t == s_ui.surface) vk_ui_resolve();
++        if (t && t == rt) flat = 0;
++    }
++    for (u32 i = 1; i < s_eng_bound.nrt; i++)
++        if (s_ui.surface && s_eng_bound.rt[i] == s_ui.surface) vk_ui_resolve();
++    if (rt && rt == s_ui.surface) {
++        if (flat) return s_ui.handle;
++        vk_ui_resolve();
++        return rt;
++    }
++    if (!flat || !P->rs.blend_enable || P->rs.depth_write || !vk_ui_fits(rt)) return rt;
++    for (u32 i = 0; i < 4; i++)
++        if (s_ui.shown[i] == rt) return vk_ui_start(rt) ? s_ui.handle : rt;
++    return rt;
++}
++
++static void vk_display_rebuild(void);
++/* The target to show for `surface`: the layer, started now if the frame had no UI. */
++static u32 vk_ui_present(u32 surface)
++{
++    static u32 next;
++    if (vk_ui_scale_wanted() != s_ui.wanted) vk_display_rebuild();
++    if (!vk_ui_fits(surface)) return surface;
++    int known = 0;
++    for (u32 i = 0; i < 4; i++) known |= s_ui.shown[i] == surface;
++    if (!known) s_ui.shown[next++ % 4u] = surface;
++    if (s_ui.surface != surface) s_ui.late++;
++    static int stats = -1;                          /* PS3RECOMP_VK_UI_STATS=1 */
++    if (stats < 0) { const char* e = getenv("PS3RECOMP_VK_UI_STATS"); stats = e && e[0] == '1'; }
++    if (++s_ui.presents % 600u == 0 && stats) {
++        VK_LOG("sharp UI, 600 frames: %llu draws on the layer, %llu starts (%llu only at the flip), %llu copied back, "
++               "%llu pictures sharpened (%llu MB now)\n", s_ui.draws, s_ui.starts, s_ui.late, s_ui.resolves,
++               s_ui.sharpened, (unsigned long long)(s_sharp.bytes >> 20));
++        s_ui.draws = s_ui.starts = s_ui.late = s_ui.resolves = s_ui.sharpened = 0;
++    }
++    return s_ui.surface == surface || vk_ui_start(surface) ? s_ui.handle : surface;
++}
++
++static void vk_ui_shutdown(void)
++{
++    if (!s_vk.device) return;
++    if (s_ui.surface) vk_ui_resolve();
++    if (s_eb_pending) vk_eng_flush();
++    if (s_ui.src.img) vk_destroy_image(&s_ui.src);
++    vk_sharp_shutdown();
++    const u32 h = s_ui.handle;
++    s_ui.handle = 0;
++    if (h) vk_eng_release(NULL, h);
++}
++
++/* Before the display image and the anti-aliasing, which follow the layer. A
++ * layer only helps in a window that shows more than the guest size, or to keep
++ * the anti-aliasing off the UI. */
++static void vk_ui_init(void)
++{
++    const u32 want = s_ui.wanted = vk_ui_scale_wanted();
++    if (s_paa_want < 0) { const char* e = getenv("PS3RECOMP_VK_POST_AA"); s_paa_want = e && !strcmp(e, "fxaa"); }
++    if (!want || (want == 1u && !s_paa_want)) return;
++    const u32 T = want > s_rs ? want : s_rs, w = s_vk.width, h = s_vk.height;
++    if (w * T > vk_max_dim() || h * T > vk_max_dim()) return;
++    const u32 hd = vk_eng_alloc();
++    if (!hd) return;
++    vk_eng_obj* o = &s_eobj[hd];
++    if (vk_create_image(&o->im, VK_FORMAT_R8G8B8A8_UNORM, w * T, h * T,
++                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
++        vk_create_image(&s_ui.src, VK_FORMAT_R8G8B8A8_UNORM, w * s_rs, h * s_rs,
++                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
++        vk_begin()) {
++        VK_LOG("sharp UI: setup failed, the UI is drawn with the world\n");
++        vk_destroy_image(&o->im); vk_destroy_image(&s_ui.src);
++        return;
++    }
++    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++    vk_barrier_image(s_ui.src.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++    vk_submit_and_wait();
++    o->kind = VK_ENG_COLOR; o->fmt = VK_FORMAT_R8G8B8A8_UNORM; o->bpp = 4; o->w = w; o->h = h; o->scale = (u8)T;
++    s_ui.handle = hd; s_ui.scale = T;
++    VK_LOG("sharp UI: drawn at %ux%u over a %ux%u world\n", w * T, h * T, w * s_rs, h * s_rs);
++}
++
++static void vk_eng_draw_bound(rsx_topology topology, const void* vertices, u32 vertex_count,
++                              u32 stride, const u32* indices, u32 index_count);
+ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
+                         u32 stride, const u32* indices, u32 index_count)
+ {
+     (void)user;
++    const u32 rt = s_eng_bound.rt[0];
++    if (s_ui.handle) s_eng_bound.rt[0] = vk_ui_route();
++    s_ui.drawing = s_ui.handle && s_ui.scale > 1u && s_eng_bound.rt[0] == s_ui.handle;
++    if (s_ui.handle && s_eng_bound.rt[0] == s_ui.handle) s_ui.draws++;
++    if (s_ui.drawing)
++        for (u32 m = s_e2.tex_mask, u = 0; m && u < RSX_MAX_TEXTURES; u++, m >>= 1)
++            if (m & 1u) vk_sharp_make(s_e2.tex[u]);
++    vk_eng_draw_bound(topology, vertices, vertex_count, stride, indices, index_count);
++    s_ui.drawing = 0;
++    s_eng_bound.rt[0] = rt;
++}
++
++static void vk_eng_draw_bound(rsx_topology topology, const void* vertices, u32 vertex_count,
++                              u32 stride, const u32* indices, u32 index_count)
++{
+     if (!s_e2.pipeline || !vertices || !vertex_count || !stride) return;
+     if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) return;
+     vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
+@@ -5676,7 +6096,7 @@
+ 
+ static int vk_create_hi(void)
+ {
+-    s_hi_w = s_vk.width * s_rs; s_hi_h = s_vk.height * s_rs;
++    s_hi_w = s_vk.width * vk_disp_scale(); s_hi_h = s_vk.height * vk_disp_scale();
+     return vk_create_image(&s_hi, VK_FORMAT_R8G8B8A8_UNORM, s_hi_w, s_hi_h,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+@@ -5730,6 +6150,40 @@
+     return 0;
+ }
+ 
++static void vk_display_down(void)
++{
++    vk_post_aa_shutdown();
++    vk_ui_shutdown();
++    vk_box_shutdown();
++    vk_destroy_image(&s_hi);
++}
++static void vk_display_up(void)
++{
++    vk_ui_init();
++    if (vk_disp_scale() > 1 && vk_create_hi()) {
++        VK_LOG("display image at %ux failed, using 1x\n", vk_disp_scale());
++        vk_destroy_image(&s_hi);
++        vk_ui_shutdown();
++    }
++    if (s_hi.img && !vk_begin()) {
++        vk_barrier_image(s_hi.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++        vk_submit_and_wait();
++    }
++    vk_box_init();
++    vk_post_aa_init();
++}
++/* The window changed size enough for another UI scale. */
++static void vk_display_rebuild(void)
++{
++    if (s_eb_pending) vk_eng_flush();
++    pthread_mutex_lock(&s_vk.present_mu);
++    vk_present_complete_locked();
++    vk_device_idle();
++    vk_display_down();
++    vk_display_up();
++    pthread_mutex_unlock(&s_vk.present_mu);
++}
++
+ u32 rsx_vulkan_backend_set_quality(u32 scale, int fxaa)
+ {
+     if (!s_vk.device) return 0;
+@@ -5740,22 +6194,16 @@
+     pthread_mutex_lock(&s_vk.present_mu);
+     vk_present_complete_locked();
+     vk_device_idle();
+-    vk_post_aa_shutdown();
++    vk_display_down();
+     s_paa_want = fxaa;
+     if (scale != s_rs) {
+         VkFormatProperties fp;
+         pvkGetPhysicalDeviceFormatProperties(s_vk.phys, s_vk.depth_format, &fp);
+         const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+         const int depth_blit = (fp.optimalTilingFeatures & need) == need;
+-        vk_box_shutdown();
+-        vk_destroy_image(&s_hi);
+         vk_eng_drop_framebuffers();
+         vk_eng_snapshot_pool_drain();
+         s_rs = scale;
+-        if (s_rs > 1 && vk_create_hi()) {
+-            VK_LOG("render scale %ux: no display image, using 1x\n", s_rs);
+-            vk_destroy_image(&s_hi); s_rs = 1;
+-        }
+         u32 done = 0, failed = 0, programs = 0;
+         for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) {
+             vk_eng_obj* o = &s_eobj[i];
+@@ -5784,14 +6232,9 @@
+             pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+             P->fs = fs; programs++;
+         }
+-        if (s_hi.img && !vk_begin()) {
+-            vk_barrier_image(s_hi.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+-            vk_submit_and_wait();
+-        }
+-        vk_box_init();
+         VK_LOG("render scale now %ux: %u images and %u programs remade, %u failed\n", s_rs, done, programs, failed);
+     }
+-    vk_post_aa_init();
++    vk_display_up();
+     pthread_mutex_unlock(&s_vk.present_mu);
+     return s_rs;
+ }
+@@ -5939,11 +6382,8 @@
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
+-    if (s_rs > 1) {
+-        if (vk_create_hi()) return -1;
+-        VK_LOG("render scale %ux: colour and depth targets at %ux their guest size, display %ux%u\n",
+-               s_rs, s_rs, s_hi_w, s_hi_h);
+-    }
++    if (s_rs > 1)
++        VK_LOG("render scale %ux: colour and depth targets at %ux their guest size\n", s_rs, s_rs);
+     if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, s_vk.depth_aspect)) return -1;
+@@ -5955,8 +6395,7 @@
+         VK_LOG("guest programs: setup failed, fixed-function path only\n");
+         vk_guest_shutdown();
+     }
+-    vk_post_aa_init();
+-    vk_box_init();
++    vk_display_up();
+ 
+     /* Both targets UNDEFINED -> GENERAL once. Colour starts opaque black so a
+      * present before the first clear reads defined memory; depth starts at

@@ -34,7 +34,7 @@ add_custom_command(OUTPUT "${GRAPHICS_BUNDLE}"
         patches/upstream-render-parity.patch
         patches/upstream-feedback-blend.patch patches/upstream-clip-origin.patch
         patches/upstream-transfer-blend.patch
-        patches/upstream-post-aa.patch patches/upstream-render-scale.patch patches/upstream-depth-sample.patch patches/upstream-scale-box.patch patches/upstream-gpu-copy.patch patches/upstream-texture-hook.patch patches/upstream-gpu-kick.patch patches/upstream-defer-destroy.patch patches/upstream-merge-passes.patch patches/upstream-cpu-hot-paths.patch patches/upstream-program-cache.patch patches/upstream-vector-fetch.patch patches/upstream-live-quality.patch bridge/rsx_vk_post_aa.spv.h bridge/rsx_vk_depth_argb.spv.h bridge/rsx_vk_box_down.spv.h
+        patches/upstream-post-aa.patch patches/upstream-render-scale.patch patches/upstream-depth-sample.patch patches/upstream-scale-box.patch patches/upstream-gpu-copy.patch patches/upstream-texture-hook.patch patches/upstream-gpu-kick.patch patches/upstream-defer-destroy.patch patches/upstream-merge-passes.patch patches/upstream-cpu-hot-paths.patch patches/upstream-program-cache.patch patches/upstream-vector-fetch.patch patches/upstream-live-quality.patch patches/upstream-surface-crop.patch bridge/rsx_vk_post_aa.spv.h bridge/rsx_vk_depth_argb.spv.h bridge/rsx_vk_box_down.spv.h
     VERBATIM)
 set_source_files_properties("${GRAPHICS_BUNDLE}" PROPERTIES
     GENERATED TRUE EXTERNAL_OBJECT TRUE)

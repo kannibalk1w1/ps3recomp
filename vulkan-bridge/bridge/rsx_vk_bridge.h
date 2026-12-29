@@ -131,6 +131,15 @@ void rsx_vkb_overlay(const void* rgba, uint32_t w, uint32_t h, uint32_t x, uint3
 void rsx_vkb_request_quality(uint32_t scale, int fxaa);
 /* FSR 1 for the world when the window is larger than the render scale. */
 void rsx_vkb_request_fsr(int on);
+/* Fill a window that is not 16:9. The host must then widen the game's camera by
+ * rsx_vkb_shape(): the shown frame's width over height, divided by 16/9 (1: as
+ * the game has it, also while a frame without 3D is shown; below 1 the frame
+ * is taller). */
+void rsx_vkb_request_wide(int on);
+float rsx_vkb_shape(void);
+/* 1: keep the guest's shape, black at the sides, for a screen whose 3D is laid
+ * out to fit its flat pictures (rsx_vkb_shape() is 1 meanwhile). */
+void rsx_vkb_hold_shape(int on);
 /* Flips over the last half second, per second. */
 float rsx_vkb_fps(void);
 

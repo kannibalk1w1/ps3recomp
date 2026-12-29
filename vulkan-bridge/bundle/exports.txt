@@ -39,3 +39,6 @@ rsx_vulkan_backend_kicks
 rsx_vulkan_backend_overlay
 rsx_vulkan_backend_set_quality
 rsx_vulkan_backend_set_fsr
+rsx_vulkan_backend_set_wide
+rsx_vulkan_backend_shape
+rsx_vulkan_backend_hold_shape

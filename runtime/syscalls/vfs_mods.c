@@ -6,7 +6,8 @@
  *   mods/<mod name>/.../USRDIR/...     the same, for a full copy of the layout
  *
  * A game file is read from a mod when one has it; the game's own files are
- * never touched. Mods load in name order and a later one wins. Names that
+ * never touched. Files that the port made for a mod (mods/.built/<mod name>)
+ * win over the mod's own. Mods load in name order and a later one wins. Names that
  * start with "_" or "." are off. Case does not matter. */
 #include "vfs_mods.h"
 #include <ctype.h>
@@ -58,7 +59,8 @@ static unsigned add_folder(const char* dir, const char* base, int depth)
         const char* name = list[i]->d_name;
         char path[1024];
         struct stat st;
-        if (name[0] != '.' && snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path &&
+        if (name[0] != '.' && (depth || strcmp(name, "mod.txt")) &&     /* the recipe itself is not a game file */
+            snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path &&
             stat(path, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
                 if (depth < 16) added += add_folder(path, base, depth + 1);
@@ -69,7 +71,7 @@ static unsigned add_folder(const char* dir, const char* base, int depth)
                 char* copy = strdup(path);
                 mod_file* old = key ? find(key) : NULL;
                 if (key && copy && old) {
-                    fprintf(stderr, "[mods] %s replaces %s\n", path, old->path);
+                    if (!strstr(path, "/.built/")) fprintf(stderr, "[mods] %s replaces %s\n", path, old->path);
                     free(old->path); old->path = copy; free(key); added++;
                 } else if (key && copy) {
                     if (s_count == s_cap) {
@@ -101,7 +103,12 @@ static void load(void)
         if (name[0] != '.' && name[0] != '_' &&
             snprintf(path, sizeof path, "%s/%s", root, name) < (int)sizeof path &&
             stat(path, &st) == 0 && S_ISDIR(st.st_mode))
-            fprintf(stderr, "[mods] %s: %u files\n", name, add_folder(path, path, 0));
+        {
+            unsigned files = add_folder(path, path, 0);
+            if (snprintf(path, sizeof path, "%s/.built/%s", root, name) < (int)sizeof path)
+                files += add_folder(path, path, 0);
+            fprintf(stderr, "[mods] %s: %u files\n", name, files);
+        }
         free(list[i]);
     }
     free(list);

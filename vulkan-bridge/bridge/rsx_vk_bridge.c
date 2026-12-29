@@ -710,6 +710,7 @@ int rsx_vkb_complete_prefix(uint32_t reason)
 /* ---- host settings ------------------------------------------------------ */
 int      rsx_vulkan_backend_overlay(const void* rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y);
 uint32_t rsx_vulkan_backend_set_quality(uint32_t scale, int fxaa);
+void     rsx_vulkan_backend_set_fsr(int on);
 static struct {
     pthread_mutex_t mu;
     void* rgba; uint32_t w, h, x, y;
@@ -740,6 +741,8 @@ void rsx_vkb_request_quality(uint32_t scale, int fxaa)
     __atomic_store_n(&H.quality_changed, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&H.mu);
 }
+
+void rsx_vkb_request_fsr(int on) { rsx_vulkan_backend_set_fsr(on); }
 
 float rsx_vkb_fps(void)
 {

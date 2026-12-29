@@ -129,6 +129,8 @@ const void* rsx_vkb_gcm_tap(void);
 void rsx_vkb_overlay(const void* rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y);
 /* Render scale 1 to 4 and post-process anti-aliasing, changed while running. */
 void rsx_vkb_request_quality(uint32_t scale, int fxaa);
+/* FSR 1 for the world when the window is larger than the render scale. */
+void rsx_vkb_request_fsr(int on);
 /* Flips over the last half second, per second. */
 float rsx_vkb_fps(void);
 

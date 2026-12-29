@@ -38,3 +38,4 @@ rsx_vulkan_backend_kick
 rsx_vulkan_backend_kicks
 rsx_vulkan_backend_overlay
 rsx_vulkan_backend_set_quality
+rsx_vulkan_backend_set_fsr

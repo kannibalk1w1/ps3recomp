@@ -1,0 +1,162 @@
+--- a/rsx_vulkan_backend.c
++++ b/rsx_vulkan_backend.c
+@@ -527,6 +527,7 @@
+  * titles whose own anti-aliasing (SPU MLAA) is switched off for speed.
+  * -------------------------------------------------------------------------*/
+ #include "rsx_vk_post_aa.spv.h"
++#include "rsx_vk_fsr1.spv.h"
+ #include "rsx_vk_depth_argb.spv.h"
+ #include "rsx_vk_box_down.spv.h"
+ #include "rsx_vk_sharp_up.spv.h"
+@@ -620,7 +621,7 @@
+      * -> s_paa.img when the layer is larger. */
+     const u32 pw = s_ui.handle ? s_vk.width * s_rs : vk_disp_w(), ph = s_ui.handle ? s_vk.height * s_rs : vk_disp_h();
+     if (vk_create_image(&s_paa.img, VK_FORMAT_R8G8B8A8_UNORM, pw, ph,
+-                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) ||
+         pvkCreateSampler(s_vk.device, &sci, NULL, &s_paa.smp) != VK_SUCCESS ||
+         pvkCreateDescriptorSetLayout(s_vk.device, &dci, NULL, &s_paa.dsl) != VK_SUCCESS)
+@@ -5648,6 +5649,119 @@
+            o->fmt == VK_FORMAT_R8G8B8A8_UNORM && o->w == s_vk.width && o->h == s_vk.height && vk_osc(o) == s_rs;
+ }
+ 
++/* ---- FSR 1 ------------------------------------------------------------------
++ * The world onto a larger layer: EASU into s_fsr.img, RCAS into the layer. Sets
++ * 0 and 1 read the anti-aliased world and s_ui.src, set 2 is the second pass. */
++static struct {
++    int tried, on;
++    vk_image img;
++    VkSampler smp;
++    VkDescriptorSetLayout dsl;
++    VkPipelineLayout pl;
++    VkPipeline pipe;
++    VkDescriptorPool pool;
++    VkDescriptorSet set[3];
++} s_fsr;
++static volatile int s_fsr_want = -1;        /* -1: ask the environment */
++void rsx_vulkan_backend_set_fsr(int on) { s_fsr_want = on != 0; }
++
++static void vk_fsr_shutdown(void)
++{
++    if (s_fsr.pipe) pvkDestroyPipeline(s_vk.device, s_fsr.pipe, NULL);
++    if (s_fsr.pl)   pvkDestroyPipelineLayout(s_vk.device, s_fsr.pl, NULL);
++    if (s_fsr.pool) pvkDestroyDescriptorPool(s_vk.device, s_fsr.pool, NULL);
++    if (s_fsr.dsl)  pvkDestroyDescriptorSetLayout(s_vk.device, s_fsr.dsl, NULL);
++    if (s_fsr.smp)  pvkDestroySampler(s_vk.device, s_fsr.smp, NULL);
++    if (s_fsr.img.img) vk_destroy_image(&s_fsr.img);
++    memset(&s_fsr, 0, sizeof s_fsr);
++}
++/* Inside vk_ui_start's recording: 1 when the world is to be scaled up with FSR. */
++static int vk_fsr_ready(void)
++{
++    if (s_fsr_want < 0) { const char* e = getenv("PS3RECOMP_VK_FSR"); s_fsr_want = e && e[0] == '1'; }
++    if (!s_fsr_want || s_ui.scale <= s_rs) return 0;
++    if (s_fsr.tried) return s_fsr.on;
++    s_fsr.tried = 1;
++    VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
++        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
++        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f };
++    VkDescriptorSetLayoutBinding bind[2] = {
++        { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
++        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
++    };
++    VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++                                            .bindingCount = 2, .pBindings = bind };
++    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 24 };
++    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 },
++                                   { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 } };
++    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++                                       .maxSets = 3, .poolSizeCount = 2, .pPoolSizes = ps };
++    VkShaderModuleCreateInfo mci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++                                     .codeSize = sizeof rsx_vk_fsr1_spv, .pCode = rsx_vk_fsr1_spv };
++    VkShaderModule mod = VK_NULL_HANDLE;
++    if (vk_create_image(&s_fsr.img, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width * s_ui.scale, s_vk.height * s_ui.scale,
++                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
++        pvkCreateSampler(s_vk.device, &sci, NULL, &s_fsr.smp) != VK_SUCCESS ||
++        pvkCreateDescriptorSetLayout(s_vk.device, &dci, NULL, &s_fsr.dsl) != VK_SUCCESS) goto fail;
++    VkPipelineLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++        .setLayoutCount = 1, .pSetLayouts = &s_fsr.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
++    if (pvkCreatePipelineLayout(s_vk.device, &lci, NULL, &s_fsr.pl) != VK_SUCCESS ||
++        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_fsr.pool) != VK_SUCCESS ||
++        pvkCreateShaderModule(s_vk.device, &mci, NULL, &mod) != VK_SUCCESS) goto fail;
++    VkComputePipelineCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main" },
++        .layout = s_fsr.pl };
++    VkResult pr = pvkCreateComputePipelines(s_vk.device, VK_NULL_HANDLE, 1, &cpi, NULL, &s_fsr.pipe);
++    pvkDestroyShaderModule(s_vk.device, mod, NULL);
++    mod = VK_NULL_HANDLE;
++    if (pr != VK_SUCCESS) goto fail;
++    VkDescriptorSetLayout layouts[3] = { s_fsr.dsl, s_fsr.dsl, s_fsr.dsl };
++    VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++                                       .descriptorPool = s_fsr.pool, .descriptorSetCount = 3, .pSetLayouts = layouts };
++    if (pvkAllocateDescriptorSets(s_vk.device, &ai, s_fsr.set) != VK_SUCCESS) goto fail;
++    const VkImageView in[3] = { s_paa.on ? s_paa.img.view : s_ui.src.view, s_ui.src.view, s_fsr.img.view };
++    for (int i = 0; i < 3; i++) {
++        VkDescriptorImageInfo src = { s_fsr.smp, in[i], VK_IMAGE_LAYOUT_GENERAL };
++        VkDescriptorImageInfo dst = { VK_NULL_HANDLE, i == 2 ? vk_ui_view() : s_fsr.img.view, VK_IMAGE_LAYOUT_GENERAL };
++        VkWriteDescriptorSet w[2] = {
++            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_fsr.set[i], .dstBinding = 0,
++              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &src },
++            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_fsr.set[i], .dstBinding = 1,
++              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dst },
++        };
++        pvkUpdateDescriptorSets(s_vk.device, 2, w, 0, NULL);
++    }
++    vk_barrier_image(s_fsr.img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++    s_fsr.on = 1;
++    VK_LOG("FSR 1: the world goes from %ux%u to %ux%u\n", s_vk.width * s_rs, s_vk.height * s_rs,
++           s_vk.width * s_ui.scale, s_vk.height * s_ui.scale);
++    return 1;
++fail:
++    if (mod) pvkDestroyShaderModule(s_vk.device, mod, NULL);
++    VK_LOG("FSR 1: setup failed, plain scaling instead\n");
++    vk_fsr_shutdown();
++    s_fsr.tried = 1;
++    return 0;
++}
++static void vk_fsr_record(int set)
++{
++    const u32 w = s_vk.width * s_ui.scale, h = s_vk.height * s_ui.scale;
++    struct { int32_t from[2], to[2], pass; float stops; } pc = {
++        { (int32_t)(s_vk.width * s_rs), (int32_t)(s_vk.height * s_rs) }, { (int32_t)w, (int32_t)h }, 0, 0.2f };
++    pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_fsr.pipe);
++    for (pc.pass = 0; pc.pass < 2; pc.pass++) {
++        if (pc.pass) vk_cmd_after_everything(s_vk.cmd);
++        pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_fsr.pl, 0, 1,
++                                 &s_fsr.set[pc.pass ? 2 : set], 0, NULL);
++        pvkCmdPushConstants(s_vk.cmd, s_fsr.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
++        pvkCmdDispatch(s_vk.cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
++    }
++}
++
+ static int vk_ui_start(u32 surface)
+ {
+     vk_ui_resolve();
+@@ -5665,8 +5779,13 @@
+         pvkCmdDispatch(s_vk.cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
+         if (s_ui.scale != s_rs) {
+             vk_cmd_after_everything(s_vk.cmd);
+-            vk_ui_blit(s_paa.img.img, s_rs, layer, s_ui.scale);
++            if (vk_fsr_ready()) vk_fsr_record(0);
++            else vk_ui_blit(s_paa.img.img, s_rs, layer, s_ui.scale);
+         }
++    } else if (vk_fsr_ready()) {
++        vk_ui_blit(from, s_rs, s_ui.src.img, s_rs);
++        vk_cmd_after_everything(s_vk.cmd);
++        vk_fsr_record(1);
+     } else vk_ui_blit(from, s_rs, layer, s_ui.scale);
+     vk_ui_record_end(batch);
+     s_ui.surface = surface;
+@@ -5730,6 +5849,7 @@
+     if (s_ui.surface) vk_ui_resolve();
+     if (s_eb_pending) vk_eng_flush();
+     if (s_ui.src.img) vk_destroy_image(&s_ui.src);
++    vk_fsr_shutdown();
+     vk_sharp_shutdown();
+     const u32 h = s_ui.handle;
+     s_ui.handle = 0;

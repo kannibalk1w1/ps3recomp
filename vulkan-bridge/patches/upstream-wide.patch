@@ -85,6 +85,17 @@
      vk_barrier_image_on(cb, s_ov.im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
      vk_barrier_image_on(cb, vk_disp_img(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
      VkImageBlit b = {
+@@ -3722,8 +3745,8 @@
+     if (!s_ov.im.img) {
+         if (s_eb_pending) vk_eng_flush();
+         if (vk_create_image(&s_ov.im, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
+-                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+-                            VK_IMAGE_ASPECT_COLOR_BIT) || vk_begin()) {
++                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                            VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT) || vk_begin()) {
+             vk_destroy_image(&s_ov.im); return -1;
+         }
+         vk_barrier_image(s_ov.im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
 @@ -5626,8 +5649,16 @@
          .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
          .dstOffsets = { { 0, 0, 0 }, { (int32_t)(s_vk.width * T), (int32_t)(s_vk.height * T), 1 } },
@@ -371,3 +382,14 @@
          VK_LOG("display image at %ux failed, using 1x\n", vk_disp_scale());
          vk_destroy_image(&s_hi);
          vk_ui_shutdown();
+@@ -6294,6 +6408,10 @@
+     }
+     vk_box_init();
+     vk_post_aa_init();
++    if (s_paa.img.img && !vk_begin()) {
++        vk_barrier_image(s_paa.img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++        vk_submit_and_wait();
++    }
+ }
+ /* The window changed size enough for another UI scale. */
+ static void vk_display_rebuild(void)

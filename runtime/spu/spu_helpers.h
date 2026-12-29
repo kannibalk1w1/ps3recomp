@@ -331,8 +331,18 @@ static inline u128 spu_fs(u128 a, u128 b) { u128 r; for(int i=0;i<4;i++) r._f32[
 /* Float<->int conversions with scale (RI8): CFLTS/CFLTU use 2^(173-i8);
  * CSFLT/CUFLT use 2^(i8-155). The scale table and product are float, so its
  * overflow/underflow behavior is architectural before the integer clamps. */
+/* 2^e, exact. The conversion scales are immediates, so this folds to a constant
+ * where exp2f was left as a library call per conversion. */
+static inline float spu__pow2f(int e)
+{
+    if (e >= -126 && e <= 127) {
+        const uint32_t bits = (uint32_t)(e + 127) << 23;
+        float f; memcpy(&f, &bits, 4); return f;
+    }
+    return exp2f((float)e);
+}
 static inline SPU_SSSE3_TARGET u128 spu_cflts(u128 a, int i8){
-    const float f=exp2f((float)(173-i8));
+    const float f=spu__pow2f(173-i8);
 #ifdef SPU_SHUFB_SSSE3
     /* cvttps already yields INT_MIN for NaN, negative overflow, and the exact
      * lower bound. Only positive overflow needs replacing with INT_MAX. */
@@ -357,11 +367,11 @@ static inline SPU_SSSE3_TARGET u128 spu_cflts(u128 a, int i8){
     return r;
 #endif
 }
-static inline u128 spu_cfltu(u128 a, int i8){ u128 r; float f=exp2f((float)(173-i8));
+static inline u128 spu_cfltu(u128 a, int i8){ u128 r; float f=spu__pow2f(173-i8);
     for(int i=0;i<4;i++){ float v=a._f32[i]*f; if(isnan(v)||v<0.0f) r._u32[i]=0; else if(v>=4294967296.0f) r._u32[i]=UINT32_MAX; else r._u32[i]=(uint32_t)v; } return r; }
-static inline u128 spu_csflt(u128 a, int i8){ u128 r; float f=exp2f((float)(i8-155));
+static inline u128 spu_csflt(u128 a, int i8){ u128 r; float f=spu__pow2f(i8-155);
     for(int i=0;i<4;i++) r._f32[i]=(float)a._s32[i]*f; return r; }
-static inline u128 spu_cuflt(u128 a, int i8){ u128 r; float f=exp2f((float)(i8-155));
+static inline u128 spu_cuflt(u128 a, int i8){ u128 r; float f=spu__pow2f(i8-155);
     for(int i=0;i<4;i++) r._f32[i]=(float)a._u32[i]*f; return r; }
 /* SPU single precision has an extra finite exponent, not IEEE Inf/NaN.
  * In particular, 0 * 0xffffffff is zero, not a NaN whose low bit rejects

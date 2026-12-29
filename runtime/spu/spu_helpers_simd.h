@@ -309,11 +309,11 @@ SV_INLINE sv sv_fcgt(sv a, sv b) { return SV_SI(_mm_cmpgt_ps(SV_PS(a), SV_PS(b))
 SV_G2(fcmeq) SV_G2(fcmgt)
 SV_INLINE sv sv_cflts(sv a, int i)
 {
-    const __m128 v = _mm_mul_ps(SV_PS(a), _mm_set1_ps(exp2f((float)(173 - i))));
+    const __m128 v = _mm_mul_ps(SV_PS(a), _mm_set1_ps(spu__pow2f(173 - i)));
     /* cvttps gives INT_MIN for every out-of-range lane; positive overflow -> INT_MAX */
     return _mm_xor_si128(_mm_cvttps_epi32(v), SV_SI(_mm_cmpge_ps(v, _mm_set1_ps(2147483648.0f))));
 }
-SV_INLINE sv sv_csflt(sv a, int i) { return SV_SI(_mm_mul_ps(_mm_cvtepi32_ps(a), _mm_set1_ps(exp2f((float)(i - 155))))); }
+SV_INLINE sv sv_csflt(sv a, int i) { return SV_SI(_mm_mul_ps(_mm_cvtepi32_ps(a), _mm_set1_ps(spu__pow2f(i - 155)))); }
 SV_G1I(cfltu) SV_G1I(cuflt)
 SV_G1(frest) SV_G1(frsqest)
 SV_INLINE sv sv_fi(sv a, sv b)

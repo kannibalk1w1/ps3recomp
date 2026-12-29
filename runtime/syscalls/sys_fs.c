@@ -3,6 +3,7 @@
  */
 
 #include "sys_fs.h"
+#include "vfs_mods.h"
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdio.h>
@@ -446,6 +447,7 @@ int64_t sys_fs_open(ppu_context* ctx)
             mode = "rb";
     }
 
+    if (!strcmp(mode, "rb")) ps3_vfs_mod_path(host_path, sizeof(host_path));
     FILE* fp = fopen(host_path, mode);
 
     /* If CREAT flag set and file doesn't exist, try creating it */
@@ -707,6 +709,7 @@ int64_t sys_fs_stat(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    ps3_vfs_mod_path(host_path, sizeof(host_path));
 
     struct stat st;
 #ifdef _WIN32

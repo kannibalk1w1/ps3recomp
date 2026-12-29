@@ -16,6 +16,7 @@
 #include "ppu_recomp.h"      /* ppu_context */
 #include "ps3emu/nid.h"      /* ps3_compute_nid */
 #include "ps3emu/error_codes.h"
+#include "../syscalls/vfs_mods.h"
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
 #include <errno.h>
 #include <stdint.h>
@@ -306,6 +307,7 @@ static void cellFsOpen(ppu_context* ctx)
     if (flags & CELL_FS_O_TRUNC)  oflags |= O_TRUNC;
     if (flags & CELL_FS_O_APPEND) oflags |= O_APPEND;
 
+    if (oflags == O_RDONLY) ps3_vfs_mod_path(hpath, sizeof hpath);
     int hfd = open(hpath, oflags | O_BINARY, 0666);
     if (hfd < 0) {
         fprintf(stderr, "[fs] open FAIL '%s' -> '%s'\n", gpath, hpath);
@@ -597,6 +599,7 @@ static void cellFsStat(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t sb = (uint32_t)ctx->gpr[4];
     host_path(hpath, sizeof hpath, gpath);
+    ps3_vfs_mod_path(hpath, sizeof hpath);
     struct stat st;
     if (stat(hpath, &st) != 0) {
         if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);

@@ -179,7 +179,7 @@
      return ((int)o->cube == want_cube) ? o->im.view : VK_NULL_HANDLE;
  }
  
-@@ -5361,10 +5405,386 @@
+@@ -5361,10 +5405,389 @@
      return 0;
  }
  
@@ -196,18 +196,21 @@
 + * title that does not draw in that order is still drawn right.
 + *
 + * PS3RECOMP_VK_UI_STATS=1 logs what it does every 600 frames.
-+ * PS3RECOMP_VK_UI_SCALE: 1 to 4, or 0 for no layer; unset follows the window. */
++ * PS3RECOMP_VK_UI_SCALE: 1 to 4, or 0 for no layer; unset follows the window, up to
++ * PS3RECOMP_VK_UI_MAX (3). */
 +static u32 vk_ui_scale_wanted(void)
 +{
-+    static int set = -2;
++    static int set = -2, most = 3;
 +    if (set == -2) {
 +        const char* e = getenv("PS3RECOMP_VK_UI_SCALE");
 +        set = e && *e ? atoi(e) : -1;
 +        if (set > 4) set = 4;
++        const char* m = getenv("PS3RECOMP_VK_UI_MAX");
++        if (m && atoi(m) > 0) most = atoi(m);
 +        const char* t = getenv("PS3RECOMP_RSX_PRESENT_THREAD");     /* shows the target itself */
 +        if (t && t[0] == '1') set = 0;
 +    }
-+    return set >= 0 ? (u32)set : s_ui_auto;
++    return set >= 0 ? (u32)set : s_ui_auto < (u32)most ? s_ui_auto : (u32)most;
 +}
 +
 +/* ---- sharp UI pictures ------------------------------------------------------
@@ -566,7 +569,7 @@
      if (!s_e2.pipeline || !vertices || !vertex_count || !stride) return;
      if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) return;
      vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
-@@ -5676,7 +6096,7 @@
+@@ -5676,7 +6099,7 @@
  
  static int vk_create_hi(void)
  {
@@ -575,7 +578,7 @@
      return vk_create_image(&s_hi, VK_FORMAT_R8G8B8A8_UNORM, s_hi_w, s_hi_h,
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                             VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-@@ -5730,6 +6150,40 @@
+@@ -5730,6 +6153,40 @@
      return 0;
  }
  
@@ -616,7 +619,7 @@
  u32 rsx_vulkan_backend_set_quality(u32 scale, int fxaa)
  {
      if (!s_vk.device) return 0;
-@@ -5740,22 +6194,16 @@
+@@ -5740,22 +6197,16 @@
      pthread_mutex_lock(&s_vk.present_mu);
      vk_present_complete_locked();
      vk_device_idle();
@@ -640,7 +643,7 @@
          u32 done = 0, failed = 0, programs = 0;
          for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) {
              vk_eng_obj* o = &s_eobj[i];
-@@ -5784,14 +6232,9 @@
+@@ -5784,14 +6235,9 @@
              pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
              P->fs = fs; programs++;
          }
@@ -656,7 +659,7 @@
      pthread_mutex_unlock(&s_vk.present_mu);
      return s_rs;
  }
-@@ -5939,11 +6382,8 @@
+@@ -5939,11 +6385,8 @@
                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                          VK_IMAGE_USAGE_STORAGE_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
@@ -670,7 +673,7 @@
      if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, s_vk.depth_aspect)) return -1;
-@@ -5955,8 +6395,7 @@
+@@ -5955,8 +6398,7 @@
          VK_LOG("guest programs: setup failed, fixed-function path only\n");
          vk_guest_shutdown();
      }

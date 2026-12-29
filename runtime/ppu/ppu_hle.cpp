@@ -41,6 +41,29 @@ static ps3_nid_entry  g_hle_storage[HLE_NID_CAP];
 static ps3_nid_table  g_hle_nids;
 static int            g_hle_inited = 0;
 
+/* NID -> table positions, so a call does not walk both tables. Open addressing
+ * over the two registries (never more than half full). Entries are only added,
+ * at registration; the NID is published last, so a reader sees a whole entry. */
+#define HLE_INDEX_SIZE 16384u
+static struct { uint32_t nid; uint16_t ctx, generic; } g_hle_index[HLE_INDEX_SIZE];  /* position + 1 */
+static inline uint32_t hle_index_slot(uint32_t nid)
+{
+    uint32_t s = (nid * 0x9E3779B1u) >> 18;
+    for (;;) {
+        const uint32_t k = __atomic_load_n(&g_hle_index[s].nid, __ATOMIC_ACQUIRE);
+        if (k == nid || !k) return s;
+        s = (s + 1u) & (HLE_INDEX_SIZE - 1u);
+    }
+}
+static void hle_index_add(uint32_t nid, uint32_t ctx, uint32_t generic)
+{
+    if (!nid) return;                      /* 0 marks an empty slot */
+    const uint32_t s = hle_index_slot(nid);
+    if (ctx) __atomic_store_n(&g_hle_index[s].ctx, (uint16_t)ctx, __ATOMIC_RELEASE);
+    if (generic) __atomic_store_n(&g_hle_index[s].generic, (uint16_t)generic, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hle_index[s].nid, nid, __ATOMIC_RELEASE);
+}
+
 extern "C" void ps3_hle_register(uint32_t nid, const char* name, void* handler)
 {
     if (!g_hle_inited) { ps3_nid_table_init(&g_hle_nids, g_hle_storage, HLE_NID_CAP); g_hle_inited = 1; }
@@ -59,6 +82,7 @@ extern "C" void ps3_hle_register(uint32_t nid, const char* name, void* handler)
                 g_hle_nids.count, nid, name ? name : "<unnamed>");
         abort();
     }
+    hle_index_add(nid, 0, g_hle_nids.count);
 }
 
 extern "C" uint32_t ps3_hle_count(void) { return g_hle_inited ? g_hle_nids.count : 0; }
@@ -92,15 +116,15 @@ extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn 
     g_ctx[g_ctx_count].name = name;
     g_ctx[g_ctx_count].fn = fn;
     ++g_ctx_count;
+    hle_index_add(nid, g_ctx_count, 0);
 }
 
 extern "C" uint32_t ps3_hle_ctx_count(void) { return g_ctx_count; }
 
 extern "C" int ps3_hle_has(uint32_t nid)
 {
-    for (uint32_t i = 0; i < g_ctx_count; i++)
-        if (g_ctx[i].nid == nid) return 1;
-    return g_hle_inited && ps3_nid_table_find(&g_hle_nids, nid) != nullptr;
+    const auto& at = g_hle_index[hle_index_slot(nid)];
+    return nid && (at.ctx || at.generic);
 }
 
 /* Generic PPC integer/pointer ABI adapter. */
@@ -926,10 +950,10 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         }
     }
 
-    for (uint32_t i = 0; i < g_ctx_count; i++)
-        if (g_ctx[i].nid == nid) { g_ctx[i].fn(ctx); return; }
+    const auto& at = g_hle_index[hle_index_slot(nid)];
+    if (nid && at.ctx) { g_ctx[at.ctx - 1].fn(ctx); return; }
 
-    ps3_nid_entry* e = g_hle_inited ? ps3_nid_table_find(&g_hle_nids, nid) : nullptr;
+    ps3_nid_entry* e = nid && at.generic ? &g_hle_storage[at.generic - 1] : nullptr;
     if (!e || !e->handler) {
         /* YDKJ_TUNERFIX: sysPrxForUser 0xE0998DBF is the profiler-presence query called
          * by libsre _cellSpursIsLaunchedFromTuner (0x3000D318). On a normal (non-tuner)

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #include "rsx_vk_engine_observer.h"
 extern uint8_t* vm_base;
 int cellGcmResolveLocatedChecked(int local, uint32_t offset, uint32_t* out);
@@ -706,6 +707,78 @@ int rsx_vkb_complete_prefix(uint32_t reason)
     return 0;
 }
 
+/* ---- host settings ------------------------------------------------------ */
+int      rsx_vulkan_backend_overlay(const void* rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y);
+uint32_t rsx_vulkan_backend_set_quality(uint32_t scale, int fxaa);
+static struct {
+    pthread_mutex_t mu;
+    void* rgba; uint32_t w, h, x, y;
+    int overlay_changed, quality_changed, fxaa;
+    uint32_t scale;
+    float fps;
+} H = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+void rsx_vkb_overlay(const void* rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y)
+{
+    void* copy = NULL;
+    if (rgba && w && h) {
+        copy = malloc((size_t)w * h * 4u);
+        if (!copy) return;
+        memcpy(copy, rgba, (size_t)w * h * 4u);
+    }
+    pthread_mutex_lock(&H.mu);
+    free(H.rgba);
+    H.rgba = copy; H.w = w; H.h = h; H.x = x; H.y = y;
+    __atomic_store_n(&H.overlay_changed, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&H.mu);
+}
+
+void rsx_vkb_request_quality(uint32_t scale, int fxaa)
+{
+    pthread_mutex_lock(&H.mu);
+    H.scale = scale; H.fxaa = fxaa;
+    __atomic_store_n(&H.quality_changed, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&H.mu);
+}
+
+float rsx_vkb_fps(void)
+{
+    float f; __atomic_load(&H.fps, &f, __ATOMIC_RELAXED); return f;
+}
+
+static void host_overlay_apply(void)
+{
+    if (!__atomic_load_n(&H.overlay_changed, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&H.mu);
+    H.overlay_changed = 0;
+    rsx_vulkan_backend_overlay(H.rgba, H.w, H.h, H.x, H.y);
+    free(H.rgba); H.rgba = NULL;
+    pthread_mutex_unlock(&H.mu);
+}
+
+static void host_quality_apply(void)
+{
+    if (!__atomic_load_n(&H.quality_changed, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&H.mu);
+    H.quality_changed = 0;
+    const uint32_t scale = H.scale; const int fxaa = H.fxaa;
+    pthread_mutex_unlock(&H.mu);
+    rsx_vulkan_backend_set_quality(scale, fxaa);
+}
+
+static void host_count_flip(void)
+{
+    static uint64_t t0; static uint32_t n;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (!t0) { t0 = t; return; }
+    n++;
+    if (t - t0 < 500000000ull) return;
+    float f = (float)((double)n * 1e9 / (double)(t - t0));
+    __atomic_store(&H.fps, &f, __ATOMIC_RELAXED);
+    t0 = t; n = 0;
+}
+
 int rsx_vkb_present_buffer(uint32_t buffer_id)
 {
     if (!B.active) return -1;
@@ -730,7 +803,10 @@ int rsx_vkb_present_buffer(uint32_t buffer_id)
     }
     rsx_draw_engine_note_flip(buffer_id);
     const uint64_t pr_t = s_perf > 0 ? perf_now() : 0;
+    host_overlay_apply();
     rsx_vulkan_backend_present();
+    host_quality_apply();
+    host_count_flip();
     if (pr_t) { P.present_ns += perf_now() - pr_t; perf_frame(); }
     uint64_t executed = rsx_vulkan_backend_guest_draws();
     uint64_t dropped = B.issued_this_frame > executed ? B.issued_this_frame - executed : 0;

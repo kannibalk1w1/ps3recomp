@@ -1,0 +1,347 @@
+--- a/rsx_vulkan_backend.c
++++ b/rsx_vulkan_backend.c
+@@ -550,12 +550,14 @@
+  * guest size (a filtered copy) for the read-back, the dump and their users. */
+ static u32 s_rs = 1;
+ static vk_image s_hi;
++static struct { vk_image im; u32 w, h, x, y; } s_ov;   /* host overlay */
+ static u32 s_hi_w, s_hi_h;
+ static VkImage vk_disp_img(void) { return s_hi.img ? s_hi.img : s_vk.color.img; }
+ static VkImageView vk_disp_view(void) { return s_hi.img ? s_hi.view : s_vk.color.view; }
+ static u32 vk_disp_w(void) { return s_hi.img ? s_hi_w : s_vk.width; }
+ static u32 vk_disp_h(void) { return s_hi.img ? s_hi_h : s_vk.height; }
+ 
++static int s_paa_want = -1;          /* -1: ask the environment */
+ static void vk_post_aa_shutdown(void)
+ {
+     if (!s_vk.device) return;
+@@ -571,8 +573,11 @@
+ /* After s_vk.color exists. Failure leaves the pass off, never the backend. */
+ static void vk_post_aa_init(void)
+ {
+-    const char* e = getenv("PS3RECOMP_VK_POST_AA");
+-    if (!e || strcmp(e, "fxaa")) return;
++    if (s_paa_want < 0) {
++        const char* e = getenv("PS3RECOMP_VK_POST_AA");
++        s_paa_want = e && !strcmp(e, "fxaa");
++    }
++    if (!s_paa_want) return;
+     VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+@@ -3164,6 +3169,8 @@
+     memset(s_rs_scratch, 0, sizeof s_rs_scratch);
+     vk_box_shutdown();
+     vk_destroy_image(&s_hi);
++    vk_destroy_image(&s_ov.im);
++    memset(&s_ov, 0, sizeof s_ov);
+ }
+ /* Float formats without guaranteed linear filtering copy down by point sampling. */
+ static VkFilter vk_rs_down_filter(VkFormat f)
+@@ -3615,6 +3622,50 @@
+     }
+ }
+ 
++/* ---- host overlay ----------------------------------------------------------
++ * A small opaque picture (a host's settings menu, a frame counter) shown over
++ * the frame: kept in guest pixels, blitted onto the display image after the
++ * anti-aliasing pass at whatever scale that has. Renderer thread only. */
++
++static void vk_overlay_record(VkCommandBuffer cb)
++{
++    if (!s_ov.w || !s_ov.im.img) return;
++    const int32_t S = (int32_t)(vk_disp_w() / s_vk.width);
++    const int32_t x = (int32_t)s_ov.x * S, y = (int32_t)s_ov.y * S;
++    vk_barrier_image_on(cb, s_ov.im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    vk_barrier_image_on(cb, vk_disp_img(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    VkImageBlit b = {
++        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_ov.w, (int32_t)s_ov.h, 1 } },
++        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .dstOffsets = { { x, y, 0 }, { x + (int32_t)s_ov.w * S, y + (int32_t)s_ov.h * S, 1 } },
++    };
++    pvkCmdBlitImage(cb, s_ov.im.img, VK_IMAGE_LAYOUT_GENERAL, vk_disp_img(), VK_IMAGE_LAYOUT_GENERAL,
++                    1, &b, S == 1 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
++    vk_barrier_image_on(cb, vk_disp_img(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++}
++
++/* rgba: w x h texels, rows packed. NULL or an empty size hides the overlay. */
++int rsx_vulkan_backend_overlay(const void* rgba, u32 w, u32 h, u32 x, u32 y)
++{
++    s_ov.w = 0;
++    if (!s_vk.device || !rgba || !w || !h) return 0;
++    if (x + w > s_vk.width || y + h > s_vk.height) return -1;
++    if (!s_ov.im.img) {
++        if (s_eb_pending) vk_eng_flush();
++        if (vk_create_image(&s_ov.im, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
++                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++                            VK_IMAGE_ASPECT_COLOR_BIT) || vk_begin()) {
++            vk_destroy_image(&s_ov.im); return -1;
++        }
++        vk_barrier_image(s_ov.im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++        if (vk_submit_and_wait()) { vk_destroy_image(&s_ov.im); return -1; }
++    }
++    if (vk_eng_upload_region(s_ov.im.img, 0, 0, 0, 0, w, h, (size_t)w * 4u, h, rgba, w * 4u)) return -1;
++    s_ov.w = w; s_ov.h = h; s_ov.x = x; s_ov.y = y;
++    return 0;
++}
++
+ /* The named surface becomes the frame: blit it onto the display image, then
+  * the existing present does the readback, the PPM dump and the window. */
+ static void vk_eng_present(void* user, u32 surface)
+@@ -3648,6 +3699,7 @@
+                             vk_disp_img(), VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+                             (sw == dw && sh == dh) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+             vk_post_aa_record(cb);
++            vk_overlay_record(cb);
+             if (s_hi.img && s_box.on) {   /* the guest-size copy: read-back, dump, small window */
+                 vk_barrier_image_on(cb, s_hi.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+                 vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+@@ -3894,6 +3946,7 @@
+         }
+     if (!reused && vk_create_image(&o->im, t->fmt, t->w * vk_osc(t), t->h * vk_osc(t),
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    (t->fmt == VK_FORMAT_R8G8B8A8_UNORM ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
+                                    VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im);
+@@ -3959,8 +4012,8 @@
+         if (!snap) return 0;
+         t = &s_eobj[snap];
+         if (vk_create_image(&t->im, VK_FORMAT_R32_SFLOAT, pw, ph,
+-                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+-                            VK_IMAGE_ASPECT_COLOR_BIT)) {
++                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
+             vk_destroy_image(&t->im); memset(t, 0, sizeof *t); return 0;
+         }
+         t->kind = VK_ENG_TEXTURE; t->fmt = VK_FORMAT_R32_SFLOAT; t->bpp = 4; t->w = w; t->h = h; t->scale = (u8)S;
+@@ -4190,6 +4243,7 @@
+         }
+     if (!reused && vk_create_image(&o->im, VK_FORMAT_R8G8B8A8_UNORM, pw, ph,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im);
+         memset(o, 0, sizeof *o);
+@@ -4333,6 +4387,7 @@
+     VkFormat            rt_fmt;          /* picks the render pass it is built against */
+     u32                 cube_mask;       /* TextureCube units: the split set layout */
+     VkPipeline          variant[VK_ENG_TOPOLOGIES];
++    char*               wpos_hlsl;       /* fragment source when it reads WPOS: the scale is baked in */
+ } vk_eng_pipe;
+ 
+ static vk_eng_pipe s_epipe[VK_ENG_MAX_PIPE];
+@@ -4549,6 +4604,33 @@
+     return mask;
+ }
+ 
++#define VK_WPOS_READ "_rsx_wpos(input.position)"
++static int vk_eng_translate_fs(const char* ps_hlsl, VkShaderModule* fs)
++{
++    /* Render scale: SV_POSITION counts physical pixels; WPOS reads guest ones. */
++    char* ps_scaled = NULL;
++    if (s_rs > 1 && strstr(ps_hlsl, VK_WPOS_READ)) {
++        static const char* const entries[] = { "main(PSInput input) : SV_TARGET {\n", "main(PSInput input) {\n" };
++        const char* at = NULL; size_t elen = 0;
++        for (u32 i = 0; i < 2 && !at; i++) { at = strstr(ps_hlsl, entries[i]); elen = strlen(entries[i]); }
++        if (at) {
++            char line[96];
++            const int n = snprintf(line, sizeof line, "    input.position.xy = input.position.xy * %.9g;\n",
++                                   1.0 / (double)s_rs);
++            const size_t len = strlen(ps_hlsl), head = (size_t)(at - ps_hlsl) + elen;
++            ps_scaled = (char*)malloc(len + (size_t)n + 1);
++            if (ps_scaled) {
++                memcpy(ps_scaled, ps_hlsl, head);
++                memcpy(ps_scaled + head, line, (size_t)n);
++                memcpy(ps_scaled + head + n, ps_hlsl + head, len - head + 1);
++            }
++        }
++    }
++    const int bad = vk_eng_translate(ps_scaled ? ps_scaled : ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, fs);
++    free(ps_scaled);
++    return bad;
++}
++
+ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
+                                   const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
+                                   u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
+@@ -4576,27 +4658,8 @@
+     vk_eng_pipe* P = &s_epipe[slot];
+     memset(P, 0, sizeof *P);
+     if (vk_eng_translate(vs_hlsl, RSX_SHADER_STAGE_VERTEX, &P->vs)) return 0;
+-    /* Render scale: SV_POSITION counts physical pixels; WPOS reads guest ones. */
+-    char* ps_scaled = NULL;
+-    if (s_rs > 1 && strstr(ps_hlsl, "_rsx_wpos(input.position)")) {
+-        static const char* const entries[] = { "main(PSInput input) : SV_TARGET {\n", "main(PSInput input) {\n" };
+-        const char* at = NULL; size_t elen = 0;
+-        for (u32 i = 0; i < 2 && !at; i++) { at = strstr(ps_hlsl, entries[i]); elen = strlen(entries[i]); }
+-        if (at) {
+-            char line[96];
+-            const int n = snprintf(line, sizeof line, "    input.position.xy = input.position.xy * %.9g;\n",
+-                                   1.0 / (double)s_rs);
+-            const size_t len = strlen(ps_hlsl), head = (size_t)(at - ps_hlsl) + elen;
+-            ps_scaled = (char*)malloc(len + (size_t)n + 1);
+-            if (ps_scaled) {
+-                memcpy(ps_scaled, ps_hlsl, head);
+-                memcpy(ps_scaled + head, line, (size_t)n);
+-                memcpy(ps_scaled + head + n, ps_hlsl + head, len - head + 1);
+-            }
+-        }
+-    }
+-    const int fs_bad = vk_eng_translate(ps_scaled ? ps_scaled : ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, &P->fs);
+-    free(ps_scaled);
++    const int fs_bad = vk_eng_translate_fs(ps_hlsl, &P->fs);
++    if (!fs_bad && strstr(ps_hlsl, VK_WPOS_READ)) P->wpos_hlsl = strdup(ps_hlsl);
+     if (fs_bad) {
+         pvkDestroyShaderModule(s_vk.device, P->vs, NULL); memset(P, 0, sizeof *P); return 0;
+     }
+@@ -4620,6 +4683,7 @@
+         if (P->variant[t]) pvkDestroyPipeline(s_vk.device, P->variant[t], NULL);
+     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+     if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
++    free(P->wpos_hlsl);
+     memset(P, 0, sizeof *P);
+     if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
+ }
+@@ -5465,6 +5529,128 @@
+     .present            = vk_cb_present,
+ };
+ 
++static int vk_create_hi(void)
++{
++    s_hi_w = s_vk.width * s_rs; s_hi_h = s_vk.height * s_rs;
++    return vk_create_image(&s_hi, VK_FORMAT_R8G8B8A8_UNORM, s_hi_w, s_hi_h,
++                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                           VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
++}
++
++/* ---- live render scale and anti-aliasing -----------------------------------
++ * Between frames, on the renderer thread. Every scaled image is made again at
++ * the new scale under the same handle, with its contents filtered across, so
++ * the engine's caches stay valid and targets a title draws only once survive.
++ * The few fragment programs that read WPOS have the scale baked in and are
++ * translated again. Returns the scale in effect. */
++static VkImageUsageFlags vk_rescale_usage(const vk_eng_obj* o)
++{
++    const VkImageUsageFlags copy = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    if (o->kind == VK_ENG_DEPTH) return copy | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++    if (o->kind == VK_ENG_TEXTURE) return copy | VK_IMAGE_USAGE_SAMPLED_BIT;
++    if (o->snapshot) return copy | VK_IMAGE_USAGE_SAMPLED_BIT |
++                            (o->fmt == VK_FORMAT_R8G8B8A8_UNORM ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
++    return copy | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++}
++
++static int vk_rescale_object(vk_eng_obj* o, u32 S, int depth_blit)
++{
++    const VkImageAspectFlags asp = o->kind == VK_ENG_DEPTH ? s_vk.depth_aspect : VK_IMAGE_ASPECT_COLOR_BIT;
++    const u32 T = vk_osc(o);
++    vk_image n = {0};
++    if (o->w * S > vk_max_dim() || o->h * S > vk_max_dim() ||
++        vk_create_image(&n, o->fmt, o->w * S, o->h * S, vk_rescale_usage(o), asp) || vk_begin()) {
++        vk_destroy_image(&n); return -1;
++    }
++    vk_barrier_image(n.img, asp, VK_IMAGE_LAYOUT_UNDEFINED);
++    if (o->kind == VK_ENG_DEPTH && !depth_blit) {
++        VkClearDepthStencilValue far_plane = { 1.0f, 0 };
++        VkImageSubresourceRange r = { asp, 0, 1, 0, 1 };
++        pvkCmdClearDepthStencilImage(s_vk.cmd, n.img, VK_IMAGE_LAYOUT_GENERAL, &far_plane, 1, &r);
++    } else {
++        vk_barrier_image(o->im.img, asp, VK_IMAGE_LAYOUT_GENERAL);
++        VkImageBlit b = {
++            .srcSubresource = { asp, 0, 0, 1 },
++            .srcOffsets = { { 0, 0, 0 }, { (int32_t)(o->w * T), (int32_t)(o->h * T), 1 } },
++            .dstSubresource = { asp, 0, 0, 1 },
++            .dstOffsets = { { 0, 0, 0 }, { (int32_t)(o->w * S), (int32_t)(o->h * S), 1 } },
++        };
++        pvkCmdBlitImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, n.img, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
++                        o->kind == VK_ENG_DEPTH ? VK_FILTER_NEAREST : vk_rs_down_filter(o->fmt));
++    }
++    vk_barrier_image(n.img, asp, VK_IMAGE_LAYOUT_GENERAL);
++    if (vk_submit_and_wait()) { vk_destroy_image(&n); return -1; }
++    vk_destroy_image(&o->im);
++    o->im = n; o->scale = (u8)S;
++    return 0;
++}
++
++u32 rsx_vulkan_backend_set_quality(u32 scale, int fxaa)
++{
++    if (!s_vk.device) return 0;
++    if (scale < 1 || scale > 4) scale = s_rs;
++    fxaa = fxaa != 0;
++    if (scale == s_rs && fxaa == s_paa.on) return s_rs;
++    if (s_eb_pending) vk_eng_flush();
++    pthread_mutex_lock(&s_vk.present_mu);
++    vk_present_complete_locked();
++    vk_device_idle();
++    vk_post_aa_shutdown();
++    s_paa_want = fxaa;
++    if (scale != s_rs) {
++        VkFormatProperties fp;
++        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, s_vk.depth_format, &fp);
++        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
++        const int depth_blit = (fp.optimalTilingFeatures & need) == need;
++        vk_box_shutdown();
++        vk_destroy_image(&s_hi);
++        vk_eng_drop_framebuffers();
++        vk_eng_snapshot_pool_drain();
++        s_rs = scale;
++        if (s_rs > 1 && vk_create_hi()) {
++            VK_LOG("render scale %ux: no display image, using 1x\n", s_rs);
++            vk_destroy_image(&s_hi); s_rs = 1;
++        }
++        u32 done = 0, failed = 0, programs = 0;
++        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) {
++            vk_eng_obj* o = &s_eobj[i];
++            if ((o->kind != VK_ENG_COLOR && o->kind != VK_ENG_DEPTH && !(o->kind == VK_ENG_TEXTURE && o->scale)) ||
++                vk_osc(o) == s_rs) continue;
++            if (vk_rescale_object(o, s_rs, depth_blit)) { failed++; continue; }
++            done++;
++        }
++        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) {      /* views name the images just replaced */
++            vk_eng_obj* o = &s_eobj[i];
++            if (o->kind != VK_ENG_VIEW) continue;
++            vk_eng_obj* t = vk_eng_get(o->surface, VK_ENG_COLOR);
++            if (!t || vk_osc(o) == vk_osc(t)) continue;
++            VkImageView v = VK_NULL_HANDLE;
++            if (vk_eng_make_view(t->im.img, t->fmt, 1, vk_remap(o->remap, o->rsx_fmt), 0, &v)) { failed++; continue; }
++            pvkDestroyImageView(s_vk.device, o->im.view, NULL);
++            o->im.view = v; o->scale = t->scale;
++        }
++        for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) {
++            vk_eng_pipe* P = &s_epipe[i];
++            VkShaderModule fs = VK_NULL_HANDLE;
++            if (!P->used || !P->wpos_hlsl) continue;
++            if (vk_eng_translate_fs(P->wpos_hlsl, &fs)) { failed++; continue; }
++            for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
++                if (P->variant[t]) { pvkDestroyPipeline(s_vk.device, P->variant[t], NULL); P->variant[t] = VK_NULL_HANDLE; }
++            pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
++            P->fs = fs; programs++;
++        }
++        if (s_hi.img && !vk_begin()) {
++            vk_barrier_image(s_hi.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++            vk_submit_and_wait();
++        }
++        vk_box_init();
++        VK_LOG("render scale now %ux: %u images and %u programs remade, %u failed\n", s_rs, done, programs, failed);
++    }
++    vk_post_aa_init();
++    pthread_mutex_unlock(&s_vk.present_mu);
++    return s_rs;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Public entry points
+  * -------------------------------------------------------------------------*/
+@@ -5609,10 +5795,7 @@
+                         VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
+     if (s_rs > 1) {
+-        s_hi_w = s_vk.width * s_rs; s_hi_h = s_vk.height * s_rs;
+-        if (vk_create_image(&s_hi, VK_FORMAT_R8G8B8A8_UNORM, s_hi_w, s_hi_h,
+-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+-                            VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
++        if (vk_create_hi()) return -1;
+         VK_LOG("render scale %ux: colour and depth targets at %ux their guest size, display %ux%u\n",
+                s_rs, s_rs, s_hi_w, s_hi_h);
+     }

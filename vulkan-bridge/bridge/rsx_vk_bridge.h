@@ -123,6 +123,15 @@ int  rsx_vkb_present_buffer(uint32_t buffer_id);
  * into this bridge: pass to rsx_gcm_set_tap(). Defined in rsx_vk_bridge_tap.c. */
 const void* rsx_vkb_gcm_tap(void);
 
+/* ---- host settings, from any thread; applied by the renderer at the next flip */
+/* An opaque RGBA8 picture of w x h guest pixels at x, y over the frame (copied).
+ * NULL hides it. */
+void rsx_vkb_overlay(const void* rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y);
+/* Render scale 1 to 4 and post-process anti-aliasing, changed while running. */
+void rsx_vkb_request_quality(uint32_t scale, int fxaa);
+/* Flips over the last half second, per second. */
+float rsx_vkb_fps(void);
+
 /* ---- observation ------------------------------------------------------- */
 void     rsx_vkb_get_stats(rsx_vkb_stats* out);
 uint32_t rsx_vkb_readback_center(void);   /* 0xFFRRGGBB of the last present, 0 if none */

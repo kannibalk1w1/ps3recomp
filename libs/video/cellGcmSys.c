@@ -1885,15 +1885,19 @@ static void tj_force_flip60_vblank(void)
  * own promotion fires, and on a machine that only just makes 60 it switched
  * between 60 and 30 every few seconds. With this the mode (N at 0xC0410C)
  * stays 2 and the count it promotes on (0xC0411C) stays 0: a steady 30. */
+static int s_tj_flip_fps;      /* cellGcmSetHostFrameRate: 30, 60, or 0 = as launched */
+void cellGcmSetHostFrameRate(int fps) { __atomic_store_n(&s_tj_flip_fps, fps, __ATOMIC_RELAXED); }
+
 static void tj_flip_hold30_vblank(void)
 {
-    static int enabled = -1;
-    if (enabled < 0) {
+    static int launched = -1;
+    if (launched < 0) {
         const char* v = getenv("TJ_FLIP_HOLD30");
-        enabled = v && strcmp(v, "0") != 0;
-        if (enabled) fprintf(stderr, "[tj-flipgov] holding 30 FPS mode\n");
+        launched = v && strcmp(v, "0") != 0;
+        if (launched) fprintf(stderr, "[tj-flipgov] holding 30 FPS mode\n");
     }
-    if (!enabled) return;
+    const int host = __atomic_load_n(&s_tj_flip_fps, __ATOMIC_RELAXED);
+    if (host ? host != 30 : !launched) return;
     const u32 mode = vm_read32(0x00C0410Cu);
     if (mode == 1u) vm_write32(0x00C0410Cu, 2u);
     if (mode == 1u || mode == 2u) vm_write32(0x00C0411Cu, 0u);
@@ -1908,12 +1912,13 @@ static void tj_flip_hold30_vblank(void)
  * (its frame is done early) and the FIFO looks idle. Demotion is unchanged. */
 static void tj_flip_promote_vblank(void)
 {
-    static int enabled = -1;
-    if (enabled < 0) {
-        enabled = getenv("TJ_FLIP_PROMOTE") != NULL;
-        if (enabled) fprintf(stderr, "[tj-flipgov] 60 FPS return signal on\n");
+    static int launched = -1;
+    if (launched < 0) {
+        launched = getenv("TJ_FLIP_PROMOTE") != NULL;
+        if (launched) fprintf(stderr, "[tj-flipgov] 60 FPS return signal on\n");
     }
-    if (!enabled) return;
+    const int host = __atomic_load_n(&s_tj_flip_fps, __ATOMIC_RELAXED);
+    if (host ? host != 60 : !launched) return;
     /* The game's own tuning value "Flip30ModeLimitNum" (u32 at 0x3B43A0,
      * default 2): drop to 30 FPS once that many of the last 9 frames missed
      * a vblank. 2 trips on any brief hitch; TJ_FLIP30_LIMIT overrides it. */
@@ -1925,6 +1930,7 @@ static void tj_flip_promote_vblank(void)
             if (limit < 0 || limit > 9) limit = 0;
             if (limit) fprintf(stderr, "[tj-flipgov] Flip30ModeLimitNum=%d\n", limit);
         }
+        if (!limit && host) limit = 9;
         if (limit && vm_read32(0x003B43A0u) != (u32)limit)
             vm_write32(0x003B43A0u, (u32)limit);
     }

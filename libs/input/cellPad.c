@@ -365,6 +365,7 @@ static void pad_linux_cmd_poll(void)
         {"start", CELL_PAD_CTRL_START}, {"select", CELL_PAD_CTRL_SELECT},
         {"up", CELL_PAD_CTRL_UP}, {"down", CELL_PAD_CTRL_DOWN},
         {"left", CELL_PAD_CTRL_LEFT}, {"right", CELL_PAD_CTRL_RIGHT},
+        {"menu", CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R3},   /* the host menu */
     };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
         if (!strcmp(name, k[i].n)) {
@@ -1723,6 +1724,12 @@ static volatile int s_pad_thread_stop = 0;
 static PadHostState s_pad_polled[PAD_MAX_HOST_PORTS];   /* input thread's own */
 static struct { int pending; Uint16 large, small; } s_pad_rumble[PAD_MAX_HOST_PORTS];   /* pad_state_lock */
 
+/* A host menu over the game: sees port 0's buttons and its key (F1) on every
+ * poll, and returns nonzero while it is open, which holds the game's input
+ * neutral. Set before cellPadInit; runs on the polling thread. */
+static int (*s_pad_menu)(unsigned buttons, int key);
+void cellPadSetHostMenu(int (*menu)(unsigned buttons, int key)) { s_pad_menu = menu; }
+
 static void pad_poll_sdl2_locked(PadHostState* s_host_state);
 static void pad_poll_sdl2(void)
 {
@@ -1911,6 +1918,18 @@ static void pad_poll_sdl2_locked(PadHostState* s_host_state)
         p->press_triangle = (b & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0; p->press_circle = (b & CELL_PAD_CTRL_CIRCLE) ? 255 : 0;
         p->press_cross = (b & CELL_PAD_CTRL_CROSS) ? 255 : 0; p->press_square = (b & CELL_PAD_CTRL_SQUARE) ? 255 : 0;
         p->press_l1 = (b & CELL_PAD_CTRL_L1) ? 255 : 0;       p->press_r1 = (b & CELL_PAD_CTRL_R1) ? 255 : 0;
+    }
+    if (s_pad_menu) {
+        const Uint8* k = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
+        if (s_pad_menu(s_host_state[0].buttons, k && k[SDL_SCANCODE_F1])) {
+            for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+                const int connected = s_host_state[i].connected;
+                memset(&s_host_state[i], 0, sizeof(s_host_state[i]));
+                s_host_state[i].connected = connected;
+                s_host_state[i].analog_lx = s_host_state[i].analog_ly = 128;
+                s_host_state[i].analog_rx = s_host_state[i].analog_ry = 128;
+            }
+        }
     }
 }
 

@@ -553,9 +553,56 @@ static void tpa_dump(const char* dir, const TjPromptAtlas* a, const uint8_t* bc3
     free(img);
 }
 
+/* Bolder text (TJ_TEXT_BOOST=1..90, 0 or unset = off). The game writes its
+ * sentences into A8R8G8B8 sheets, colour times the letters' coverage, and
+ * draws them about one pixel wide: a stroke between two pixels
+ * comes out as two dim ones, and at 720p on a small screen the text looks
+ * striped. Raising the partial coverage, v^(1 - boost/100), makes the
+ * strokes even and leaves the colour and all solid pixels alone. */
+static int tj_text_boost(uint32_t w, uint32_t h, size_t bytes, uint8_t* px)
+{
+    static int boost = -1;
+    static uint8_t lut[256];
+    if (boost < 0) {
+        const char* v = getenv("TJ_TEXT_BOOST");
+        int b = v ? atoi(v) : 0;
+        if (b < 0) b = 0;
+        if (b > 90) b = 90;
+        for (int i = 1; i < 256; i++)
+            lut[i] = (uint8_t)(255.0 * pow(i / 255.0, 1.0 - b / 100.0) + 0.5);
+        if (b) fprintf(stderr, "[tj-text] bolder text, strength %d\n", b);
+        boost = b;
+    }
+    const size_t n = (size_t)w * h;
+    if (!boost || !px || w < 128 || bytes != n * 4u) return 0;
+    /* A sheet is mostly empty, and its colours are already multiplied by the
+     * coverage (alpha), whatever the text's colour. Where two letters touch,
+     * a few pixels keep one's colour and the other's alpha: allowed in
+     * proportion to the text. */
+    size_t odd = 0, ink = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t* q = px + 4u * i;
+        uint32_t v;
+        memcpy(&v, q, 4);
+        if (!v) continue;
+        if (++ink > n / 2u) return 0;
+        const uint32_t c = q[0] > q[1] ? q[0] : q[1], m = c > q[2] ? c : q[2];
+        if (m > q[3] + 2u && ++odd > 64u + n / 256u) return 0;
+    }
+    if (!ink || odd > 16u + ink / 16u) return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t* q = px + 4u * i;
+        uint32_t m = 0;
+        for (int k = 0; k < 4; k++) if (q[k] > m) m = q[k];
+        if (m) for (int k = 0; k < 4; k++) q[k] = (uint8_t)((q[k] * (uint32_t)lut[m] + m / 2u) / m);
+    }
+    return 1;
+}
+
 int rsx_prompt_texture_patch(uint32_t rsx_fmt, uint32_t w, uint32_t h,
                              const uint8_t* guest, size_t bytes, uint8_t* staging)
 {
+    if (guest && (rsx_fmt & 0x9Fu) == 0x85u) return tj_text_boost(w, h, bytes, staging);
     static int mode = -1;
     if (mode < 0) {
         const char* v = getenv("TJ_PROMPTS");

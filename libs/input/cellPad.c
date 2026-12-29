@@ -401,6 +401,7 @@ static SDL_GameController* s_sdl_controllers[PAD_MAX_HOST_PORTS];
 #include <pthread.h>
 static pthread_mutex_t s_sdl_lock = PTHREAD_MUTEX_INITIALIZER;
 void ps3recomp_sdl_lock(void)   { pthread_mutex_lock(&s_sdl_lock); }
+int  ps3recomp_sdl_trylock(void) { return pthread_mutex_trylock(&s_sdl_lock) == 0; }
 void ps3recomp_sdl_unlock(void) { pthread_mutex_unlock(&s_sdl_lock); }
 static int s_sdl_inited = 0;
 #endif
@@ -1709,15 +1710,75 @@ static u8 pad_sdl_trigger_to_u8(int raw)
     return (u8)val;
 }
 
-static void pad_poll_sdl2_locked(void);
+/* Input thread. SDL's controller update stalls now and then (8 ms every second
+ * or two on a Steam Deck, while it looks for devices), as does a rumble call
+ * (1-3 ms). On the guest thread that asked, usually the game's main thread,
+ * each one is a missed frame. So one thread does all controller calls and
+ * publishes the state; the guest copies the latest. PS3RECOMP_PAD_THREAD=0
+ * polls on the calling thread as before. */
+#define PAD_THREAD_INTERVAL_US 4000
+static pthread_t    s_pad_thread;
+static int          s_pad_thread_on = 0;          /* started; init/end only */
+static volatile int s_pad_thread_stop = 0;
+static PadHostState s_pad_polled[PAD_MAX_HOST_PORTS];   /* input thread's own */
+static struct { int pending; Uint16 large, small; } s_pad_rumble[PAD_MAX_HOST_PORTS];   /* pad_state_lock */
+
+static void pad_poll_sdl2_locked(PadHostState* s_host_state);
 static void pad_poll_sdl2(void)
 {
+    if (s_pad_thread_on) return;                  /* s_host_state is kept fresh */
     ps3recomp_sdl_lock();
-    pad_poll_sdl2_locked();
+    pad_poll_sdl2_locked(s_host_state);
     ps3recomp_sdl_unlock();
 }
 
-static void pad_poll_sdl2_locked(void)
+static void* pad_thread_main(void* arg)
+{
+    (void)arg;
+    while (!s_pad_thread_stop) {
+        ps3recomp_sdl_lock();
+        pad_poll_sdl2_locked(s_pad_polled);
+        ps3recomp_sdl_unlock();
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+            pad_state_lock();
+            if (i == 0) memcpy(s_host_state, s_pad_polled, sizeof(s_host_state));
+            const int rumble = s_pad_rumble[i].pending;
+            const Uint16 large = s_pad_rumble[i].large, small = s_pad_rumble[i].small;
+            s_pad_rumble[i].pending = 0;
+            pad_state_unlock();
+            if (!rumble || !s_sdl_controllers[i]) continue;
+            ps3recomp_sdl_lock();
+            SDL_GameControllerRumble(s_sdl_controllers[i], large, small, 100 /* duration ms */);
+            ps3recomp_sdl_unlock();
+        }
+        struct timespec ts = { 0, PAD_THREAD_INTERVAL_US * 1000L };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void pad_thread_start(void)
+{
+    const char* v = getenv("PS3RECOMP_PAD_THREAD");
+    if (s_pad_thread_on || (v && v[0] == '0')) return;
+    /* The renderer's event pump must not run the controller update as well. */
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+    memcpy(s_pad_polled, s_host_state, sizeof(s_pad_polled));
+    memset(s_pad_rumble, 0, sizeof(s_pad_rumble));
+    s_pad_thread_stop = 0;
+    if (pthread_create(&s_pad_thread, NULL, pad_thread_main, NULL) == 0) s_pad_thread_on = 1;
+}
+
+/* Not under pad_state_lock: the thread takes it. */
+static void pad_thread_finish(void)
+{
+    if (!s_pad_thread_on) return;
+    s_pad_thread_stop = 1;
+    pthread_join(s_pad_thread, NULL);
+    s_pad_thread_on = 0;
+}
+
+static void pad_poll_sdl2_locked(PadHostState* s_host_state)
 {
     SDL_GameControllerUpdate();
 
@@ -1940,6 +2001,9 @@ s32 cellPadInit(u32 max_connect)
     pad_state_lock();
     pad_poll_backend();
     pad_state_unlock();
+#if PAD_BACKEND_SDL2
+    pad_thread_start();
+#endif
 
     return CELL_OK;
 }
@@ -1951,6 +2015,9 @@ s32 cellPadEnd(void)
     if (!s_pad_initialized)
         return CELL_PAD_ERROR_NOT_OPENED;
 
+#if PAD_BACKEND_SDL2
+    pad_thread_finish();
+#endif
     pad_state_lock();
     pad_shutdown_backend();
     pad_state_unlock();
@@ -2398,7 +2465,13 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
 #endif
 
 #if PAD_BACKEND_SDL2
-    if (port_no < PAD_MAX_HOST_PORTS && s_sdl_controllers[port_no]) {
+    if (s_pad_thread_on) {
+        if (port_no < PAD_MAX_HOST_PORTS) {
+            s_pad_rumble[port_no].large = (Uint16)(large_motor * 257);
+            s_pad_rumble[port_no].small = (Uint16)(small_motor * 257);
+            s_pad_rumble[port_no].pending = 1;
+        }
+    } else if (port_no < PAD_MAX_HOST_PORTS && s_sdl_controllers[port_no]) {
         ps3recomp_sdl_lock();
         SDL_GameControllerRumble(
             s_sdl_controllers[port_no],

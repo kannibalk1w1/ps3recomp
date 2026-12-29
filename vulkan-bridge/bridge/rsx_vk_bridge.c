@@ -380,14 +380,15 @@ int  rsx_vkb_active(void) { return B.active; }
  * have no cellPad, still link. SDL's joystick state must not be pumped while
  * a guest thread polls the pads. */
 #ifndef _WIN32
-void ps3recomp_sdl_lock(void) __attribute__((weak));
+int  ps3recomp_sdl_trylock(void) __attribute__((weak));
 void ps3recomp_sdl_unlock(void) __attribute__((weak));
 #endif
 int rsx_vkb_pump_messages(void)
 {
     if (!B.active) return -1;
 #ifndef _WIN32
-    if (ps3recomp_sdl_lock) ps3recomp_sdl_lock();
+    /* Held for up to ~8 ms while SDL looks for controllers: pump next frame. */
+    if (ps3recomp_sdl_trylock && !ps3recomp_sdl_trylock()) return 0;
 #endif
     const int rc = rsx_vulkan_backend_pump_messages();
 #ifndef _WIN32

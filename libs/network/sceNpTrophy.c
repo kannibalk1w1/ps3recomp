@@ -168,6 +168,14 @@ static void (*s_unlock_hook)(int id);
 
 void sceNpTrophySetHostUnlockHook(void (*hook)(int id)) { s_unlock_hook = hook; }
 
+/* 1 once a title has registered its set: from then on unlock times are known. */
+int sceNpTrophyHostReady(void)
+{
+    for (int i = 0; i < SCE_NP_TROPHY_MAX_CONTEXTS; i++)
+        if (s_contexts[i].in_use && s_contexts[i].registered) return 1;
+    return 0;
+}
+
 /* When the first registered set's trophy was unlocked, or 0 if it is locked. */
 u64 sceNpTrophyHostUnlockTime(int id)
 {

@@ -47,6 +47,10 @@
 #  define HOST_STAT_T   struct stat
 #endif
 
+/* How often a title has read save files: lets the host notice a loaded save. */
+static unsigned s_host_reads;
+unsigned cellSaveDataHostReadCount(void) { return __atomic_load_n(&s_host_reads, __ATOMIC_RELAXED); }
+
 /* ---------------------------------------------------------------------------
  * Internal helpers
  * -----------------------------------------------------------------------*/
@@ -885,6 +889,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
             return -1;
         }
         size_t got = read_size ? fread(set->fileBuf, 1, read_size, fp) : 0;
+        if (got) __atomic_fetch_add(&s_host_reads, 1, __ATOMIC_RELAXED);
         int failed = ferror(fp);
         fclose(fp);
         if (failed)

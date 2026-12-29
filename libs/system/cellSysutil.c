@@ -9,6 +9,7 @@
 #include "cellMsgDialog.h"
 #include "ps3emu/guest_call.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 
@@ -174,6 +175,10 @@ s32 cellSysutilGetSystemParamInt(s32 id, s32* value)
     switch (id) {
     case CELL_SYSUTIL_SYSTEMPARAM_ID_LANG:
         v = CELL_SYSUTIL_LANG_ENGLISH_US;
+        {   /* PS3_SYSTEM_LANGUAGE=<0..19>: CELL_SYSUTIL_LANG_* */
+            const char* lang = getenv("PS3_SYSTEM_LANGUAGE");
+            if (lang && *lang >= '0' && *lang <= '9' && atoi(lang) <= 19) v = atoi(lang);
+        }
         break;
     case CELL_SYSUTIL_SYSTEMPARAM_ID_ENTER_BUTTON_ASSIGN:
         v = CELL_SYSUTIL_ENTER_BUTTON_ASSIGN_CROSS;

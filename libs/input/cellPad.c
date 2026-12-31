@@ -1736,6 +1736,9 @@ void cellPadSetRumbleStrength(int percent, int sample)
     s_rumble_percent = percent < 0 ? 0 : percent > 1000 ? 1000 : percent;
     if (sample) s_rumble_sample = 1;
 }
+/* Steam plays any speed on a Deck about alike. What is felt there is the second
+ * motor and the length: above 100 % both motors run, for at least this long. */
+static int pad_rumble_least_ms(void) { return s_rumble_percent >= 255 ? 350 : s_rumble_percent > 100 ? 180 : 0; }
 static u8 pad_rumble_scaled(u8 speed)
 {
     if (s_rumble_percent < 0) {
@@ -1743,6 +1746,15 @@ static u8 pad_rumble_scaled(u8 speed)
         cellPadSetRumbleStrength(e && *e ? atoi(e) : 100, 0);
     }
     const int v = speed * s_rumble_percent / 100;
+    return (u8)(v > 255 ? 255 : v);
+}
+static u8 pad_rumble_small(u8 small, u8 large)
+{
+    int v = pad_rumble_scaled(small);
+    if (large && s_rumble_percent > 100) {
+        const int extra = 60 + (s_rumble_percent - 100) * 195 / 155;
+        if (v < extra) v = extra;
+    }
     return (u8)(v > 255 ? 255 : v);
 }
 
@@ -1771,15 +1783,22 @@ static void* pad_thread_main(void* arg)
         for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
             pad_state_lock();
             if (i == 0) memcpy(s_host_state, s_pad_polled, sizeof(s_host_state));
-            const int rumble = s_pad_rumble[i].pending;
+            int rumble = s_pad_rumble[i].pending;
+            static unsigned long long s_rumble_until[PAD_MAX_HOST_PORTS];
+            struct timespec tn; clock_gettime(CLOCK_MONOTONIC, &tn);
+            const unsigned long long now_ms = (unsigned long long)tn.tv_sec * 1000u + (unsigned long long)tn.tv_nsec / 1000000u;
+            const int stop = !s_pad_rumble[i].large && !s_pad_rumble[i].small;
+            if (rumble && stop && now_ms < s_rumble_until[i]) rumble = 0;       /* stop later */
+            else s_pad_rumble[i].pending = 0;
+            if (rumble && !stop) s_rumble_until[i] = now_ms + (unsigned long long)pad_rumble_least_ms();
             const Uint16 large = s_pad_rumble[i].large, small = s_pad_rumble[i].small;
-            s_pad_rumble[i].pending = 0;
             pad_state_unlock();
             if (i == 0 && s_rumble_sample) {
                 s_rumble_sample = 0;
                 if (s_sdl_controllers[0]) {
                     ps3recomp_sdl_lock();
-                    SDL_GameControllerRumble(s_sdl_controllers[0], (Uint16)(pad_rumble_scaled(100) * 257), 0, 300);
+                    SDL_GameControllerRumble(s_sdl_controllers[0], (Uint16)(pad_rumble_scaled(100) * 257),
+                                             (Uint16)(pad_rumble_small(0, 100) * 257), (Uint32)(150 + pad_rumble_least_ms()));
                     ps3recomp_sdl_unlock();
                 }
             }
@@ -2500,8 +2519,8 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
      * whenever Tokyo Jungle updated rumble. */
     const unsigned long long param_ea = (unsigned int)(uintptr_t)param;
     /* The small motor is only on or off (0 or 1); the large one has 256 speeds. */
-    const u8 small_motor = pad_rumble_scaled(vm_read8(param_ea + CELL_PAD_ACTUATOR_PARAM_SMALL) ? 255 : 0);
     const u8 large_motor = pad_rumble_scaled(vm_read8(param_ea + CELL_PAD_ACTUATOR_PARAM_LARGE));
+    const u8 small_motor = pad_rumble_small(vm_read8(param_ea + CELL_PAD_ACTUATOR_PARAM_SMALL) ? 255 : 0, large_motor);
 
     static int trace = -1;
     static u8 last[CELL_PAD_MAX_PORT_NUM][2];

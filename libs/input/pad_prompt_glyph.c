@@ -250,6 +250,177 @@ int pad_prompt_art_render(const PadPromptArtSpec* spec, const PadPromptLabels* l
     }
 }
 
+/* ---- the game's Controls page: one 1280x720 picture with a PS3 controller --- */
+
+static const float k_line[3] = { 0.66f, 0.68f, 0.72f };
+static const float k_ink[3]  = { 0.96f, 0.96f, 0.97f };
+
+/* Draws a path's strokes over the picture. */
+static void draw_path(uint8_t* rgba, int w, int h, const Path* p, float half, const float col[3])
+{
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int i = 0; i < p->n; i++) {
+        const Seg* q = &p->s[i];
+        x0 = fminf(x0, fminf(q->x0, q->x1)); x1 = fmaxf(x1, fmaxf(q->x0, q->x1));
+        y0 = fminf(y0, fminf(q->y0, q->y1)); y1 = fmaxf(y1, fmaxf(q->y0, q->y1));
+    }
+    if (!p->n) return;
+    for (int y = (int)(y0 - half) - 1; y <= (int)(y1 + half) + 1; y++)
+        for (int x = (int)(x0 - half) - 1; x <= (int)(x1 + half) + 1; x++) {
+            if (x < 0 || y < 0 || x >= w || y >= h) continue;
+            int ink = 0;
+            for (int k = 0; k < SS * SS; k++)
+                ink += path_hit(p, x + (k % SS + 0.5f) / SS, y + (k / SS + 0.5f) / SS, half);
+            blend(rgba + 4 * ((size_t)y * w + x), col, (float)ink / (SS * SS));
+        }
+}
+
+/* A rounded rectangle's outline; r = half its size makes a circle. */
+static void path_rrect(Path* p, float x0, float y0, float x1, float y1, float r)
+{
+    const float cx[4] = { x1 - r, x1 - r, x0 + r, x0 + r }, cy[4] = { y0 + r, y1 - r, y1 - r, y0 + r };
+    float px = x0 + r, py = y0;
+    for (int c = 0; c < 4; c++)
+        for (int i = 0; i <= 8; i++) {
+            const float a = 1.5707963f * ((float)(c - 1) + (float)i / 8);
+            const float x = cx[c] + r * cosf(a), y = cy[c] + r * sinf(a);
+            path_line(p, px, py, x, y);
+            px = x; py = y;
+        }
+    path_line(p, px, py, x0 + r, y0);
+}
+
+static void draw_rrect(uint8_t* rgba, int w, int h, float x0, float y0, float x1, float y1, float r, float half)
+{
+    Path p; p.n = 0;
+    path_rrect(&p, x0, y0, x1, y1, r);
+    draw_path(rgba, w, h, &p, half, k_line);
+}
+
+static void draw_text(uint8_t* rgba, int w, int h, const char* t, float cx, float cy, float size,
+                      float half, const float col[3])
+{
+    Path p; p.n = 0;
+    path_text(&p, t, cx, cy, size);
+    draw_path(rgba, w, h, &p, half, col);
+}
+
+/* Fills a rectangle with the background beside it, row by row. What is almost
+ * that already stays, so that no edge shows. */
+static void wipe(uint8_t* rgba, int w, int x0, int y0, int x1, int y1, int left, int right)
+{
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            for (int k = 0; k < 4; k++) {
+                const int a = rgba[4 * ((size_t)y * w + left) + k], b = rgba[4 * ((size_t)y * w + right) + k];
+                const uint8_t v = (uint8_t)(a + (b - a) * (x - x0) / (x1 - x0));
+                uint8_t* d = &rgba[4 * ((size_t)y * w + x) + k];
+                if (*d > v + 2 || *d + 2 < v) *d = v;
+            }
+}
+
+static void copy_rect(uint8_t* rgba, int w, const uint8_t* from, int x0, int y0, int x1, int y1, int dx, int dy)
+{
+    for (int y = y0; y < y1; y++)
+        memcpy(rgba + 4 * ((size_t)(y + dy) * w + x0 + dx), from + 4 * ((size_t)y * w + x0), 4 * (size_t)(x1 - x0));
+}
+
+static void draw_menu_icon(uint8_t* rgba, int w, int h, float cx, float cy, float u, float half, const float col[3])
+{
+    Path p; p.n = 0;
+    for (int i = -1; i <= 1; i++) path_line(&p, cx - u, cy + 0.75f * u * i, cx + u, cy + 0.75f * u * i);
+    draw_path(rgba, w, h, &p, half, col);
+}
+
+static void draw_view_icon(uint8_t* rgba, int w, int h, float cx, float cy, float u, float half, const float col[3])
+{
+    Path p; p.n = 0;
+    const float x = cx - u, y = cy - 0.85f * u;
+    path_line(&p, x + 0.6f * u, y, x + 2 * u, y);
+    path_line(&p, x + 2 * u, y, x + 2 * u, y + 1.1f * u);
+    path_line(&p, x + 0.6f * u, y, x + 0.6f * u, y + 0.3f * u);
+    path_line(&p, x + 2 * u, y + 1.1f * u, x + 1.7f * u, y + 1.1f * u);
+    path_rrect(&p, x, y + 0.6f * u, x + 1.4f * u, y + 1.7f * u, 0.05f * u);
+    draw_path(rgba, w, h, &p, half, col);
+}
+
+/* rgba: the English page, 1280x720; before: a copy of it. */
+void pad_prompt_controls_page(uint8_t* rgba, const uint8_t* before)
+{
+    const int w = 1280, h = 720;
+    static const float green[3] = { 0.42f, 0.78f, 0.29f }, red[3]    = { 0.91f, 0.29f, 0.25f };
+    static const float blue[3]  = { 0.27f, 0.58f, 0.95f }, yellow[3] = { 0.96f, 0.78f, 0.22f };
+    /* The list: rows 38 apart, the first one's middle at y 107. */
+    static const struct { int row, x; const char* text; } names[] = {
+        { 0, 424, "B" }, { 1, 470, "B" }, { 2, 470, "Y" }, { 3, 424, "Y" }, { 4, 424, "A" }, { 5, 424, "X" },
+        { 6, 425, "RB" }, { 7, 425, "LB" },
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const int y = 107 + 38 * names[i].row, half = 12;
+        wipe(rgba, w, names[i].x - half, y - 13, names[i].x + half + 1, y + 13, 407, 530);
+        draw_text(rgba, w, h, names[i].text, (float)names[i].x, y + 0.5f, 13.5f, 1.05f, k_ink);
+    }
+    for (int i = 12; i <= 13; i++) {                /* START, SELECT: the icon, and "Button" of the first row */
+        const int y = 107 + 38 * i;
+        wipe(rgba, w, 411, y - 13, 492, y + 13, 407, 530);
+        copy_rect(rgba, w, before, 437, 107 - 12, 501, 107 + 12, 0, 38 * i);
+        if (i == 12) draw_menu_icon(rgba, w, h, 424, y + 0.5f, 7.5f, 1.0f, k_ink);
+        else         draw_view_icon(rgba, w, h, 424, y + 0.5f, 7.5f, 0.9f, k_ink);
+    }
+    draw_face(rgba, w, h, 1045, 625, 45, 'B', red);
+
+    /* The controller becomes a Steam Deck. */
+    wipe(rgba, w, 660, 192, 1130, 516, 655, 1135);
+    const float mid = 895;
+    draw_rrect(rgba, w, h, 636, 262, 1154, 470, 46, 0.9f);
+    draw_rrect(rgba, w, h, 768, 283, 1022, 446, 5, 0.8f);
+    for (int side = -1; side <= 1; side += 2) {
+#define AT(d) (mid + side * (d))
+#define BOX(a, b) fminf(AT(a), AT(b)), fmaxf(AT(a), AT(b))
+        const float pad0 = fminf(AT(142), AT(204)), pad1 = fmaxf(AT(142), AT(204));
+        draw_rrect(rgba, w, h, pad0, 364, pad1, 426, 8, 0.8f);                                /* trackpad */
+        draw_rrect(rgba, w, h, AT(163) - 24, 295, AT(163) + 24, 343, 24, 0.9f);               /* stick */
+        draw_rrect(rgba, w, h, AT(163) - 16, 303, AT(163) + 16, 335, 16, 0.7f);
+        draw_rrect(rgba, w, h, AT(196) - 11, 273, AT(196) + 11, 286, 6, 0.7f);                /* View, Menu */
+        draw_rrect(rgba, w, h, AT(173) - 14, 438, AT(173) + 14, 451, 6, 0.7f);                /* STEAM, ... */
+        draw_rrect(rgba, w, h, AT(212) - 34, 236, AT(212) + 34, 258, 7, 0.8f);                /* bumper */
+        draw_rrect(rgba, w, h, AT(212) - 28, 206, AT(212) + 28, 232, 9, 0.8f);                /* trigger */
+        draw_text(rgba, w, h, side < 0 ? "LB" : "RB", AT(212), 247, 10, 0.85f, k_ink);
+        draw_text(rgba, w, h, side < 0 ? "LT" : "RT", AT(212), 219, 10, 0.85f, k_ink);
+        Path p; p.n = 0;                                                                      /* to the stick's name */
+        path_line(&p, AT(163), 294, AT(143), 246);
+        draw_path(rgba, w, h, &p, 0.6f, k_line);
+#undef BOX
+#undef AT
+    }
+    draw_view_icon(rgba, w, h, 699, 279.5f, 4, 0.6f, k_ink);
+    draw_menu_icon(rgba, w, h, 1091, 279.5f, 4, 0.6f, k_ink);
+    for (int i = 0; i < 2; i++) {                   /* "L Stick", "R Stick" above their sticks */
+        const int x0 = i ? 922 : 800, x1 = i ? 990 : 868, to = i ? 1038 : 752;
+        for (int y = 483; y < 507; y++)
+            for (int x = x0; x < x1; x++) {
+                const uint8_t* q = before + 4 * ((size_t)y * w + x);
+                const int v = q[0] > q[1] ? q[0] : q[1];
+                blend(rgba + 4 * ((size_t)(y - 265) * w + x - (x0 + x1) / 2 + to), k_ink, v > 24 ? v / 255.0f : 0);
+            }
+    }
+    {   /* D-pad */
+        Path p; p.n = 0;
+        const float x = 675, y = 319, a = 7, b = 22;
+        const float q[13][2] = { { -a, -b }, { a, -b }, { a, -a }, { b, -a }, { b, a }, { a, a }, { a, b }, { -a, b },
+                                 { -a, a }, { -b, a }, { -b, -a }, { -a, -a }, { -a, -b } };
+        for (int i = 0; i < 12; i++) path_line(&p, x + q[i][0], y + q[i][1], x + q[i + 1][0], y + q[i + 1][1]);
+        draw_path(rgba, w, h, &p, 0.9f, k_line);
+    }
+    static const struct { float dx, dy; const char* t; } face[4] = { { 0, 19, "A" }, { 19, 0, "B" }, { -19, 0, "X" }, { 0, -19, "Y" } };
+    const float* cols[4] = { green, red, blue, yellow };
+    for (int i = 0; i < 4; i++) {
+        const float x = 1115 + face[i].dx, y = 319 + face[i].dy;
+        draw_rrect(rgba, w, h, x - 10.5f, y - 10.5f, x + 10.5f, y + 10.5f, 10.5f, 0.8f);
+        draw_text(rgba, w, h, face[i].t, x, y, 10, 0.95f, cols[i]);
+    }
+}
+
 /* Key names are the Windows key-cap path's; the glyphs do not use labels. */
 void pad_prompt_labels_from_vks(PadPromptLabels* out, const int vks[PAD_PROMPT_BUTTON_COUNT])
 {

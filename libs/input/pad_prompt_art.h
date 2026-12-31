@@ -90,6 +90,11 @@ typedef struct PadPromptArtSpec {
 int pad_prompt_art_render(const PadPromptArtSpec* spec, const PadPromptLabels* labels,
                           int w, int h, uint8_t* rgba);
 
+/* Tokyo Jungle's Controls page (English), one 1280x720 RGBA picture: button
+ * names and a Steam Deck in place of the PS3's. before is a copy of rgba.
+ * Not on Windows. */
+void pad_prompt_controls_page(uint8_t* rgba, const uint8_t* before);
+
 #ifdef __cplusplus
 }
 #endif

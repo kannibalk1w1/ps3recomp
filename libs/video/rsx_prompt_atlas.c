@@ -599,6 +599,46 @@ static int tj_text_boost(uint32_t w, uint32_t h, size_t bytes, uint8_t* px)
     return 1;
 }
 
+#ifndef _WIN32
+/* The Controls page (SELECT in play) is one flat picture. Only the blocks that
+ * change are encoded again. */
+static int tpa_controls_page(uint64_t hash, uint8_t* bc3)
+{
+    if (hash != 0xF79C42B958E7E87Dull &&                      /* EU, English */
+        hash != 0x8979F38AD7A36B9Dull) return 0;              /* US */
+    const size_t n = 1280u * 720u * 4u;
+    uint8_t* now = (uint8_t*)malloc(2u * n);
+    if (!now) return 0;
+    uint8_t* before = now + n;
+    for (uint32_t by = 0; by < 180u; by++)
+        for (uint32_t bx = 0; bx < 320u; bx++) {
+            uint8_t px[64];
+            tj_bc3_decode_block(bc3 + ((size_t)by * 320u + bx) * 16u, px);
+            for (uint32_t r = 0; r < 4u; r++)
+                memcpy(before + 4u * ((size_t)(by * 4u + r) * 1280u + bx * 4u), px + 16u * r, 16);
+        }
+    memcpy(now, before, n);
+    pad_prompt_controls_page(now, before);
+    uint32_t blocks = 0;
+    for (uint32_t by = 0; by < 180u; by++)
+        for (uint32_t bx = 0; bx < 320u; bx++) {
+            uint8_t px[64];
+            int same = 1;
+            for (uint32_t r = 0; r < 4u; r++) {
+                const size_t at = 4u * ((size_t)(by * 4u + r) * 1280u + bx * 4u);
+                memcpy(px + 16u * r, now + at, 16);
+                same &= !memcmp(now + at, before + at, 16);
+            }
+            if (same) continue;
+            tj_bc3_encode_block(px, bc3 + ((size_t)by * 320u + bx) * 16u, 1);
+            blocks++;
+        }
+    free(now);
+    fprintf(stderr, "[tj-prompts] Controls page redrawn: %u blocks\n", blocks);
+    return 1;
+}
+#endif
+
 int rsx_prompt_texture_patch(uint32_t rsx_fmt, uint32_t w, uint32_t h,
                              const uint8_t* guest, size_t bytes, uint8_t* staging)
 {
@@ -641,6 +681,9 @@ int rsx_prompt_texture_patch(uint32_t rsx_fmt, uint32_t w, uint32_t h,
         }
     }
     if (!mode || !guest || !staging || (rsx_fmt & 0x9Fu) != 0x88u) return 0;
+#ifndef _WIN32
+    if (w == 1280u && h == 720u && bytes == 1280u * 720u) return tpa_controls_page(rsx_stream_hash64(guest, bytes), staging);
+#endif
     uint32_t n = 0;
     const TjPromptAtlas* table = tj_prompt_atlas_table(&n);
     int shape = 0;

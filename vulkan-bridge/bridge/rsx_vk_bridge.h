@@ -83,6 +83,7 @@ void rsx_vkb_set_strict(int strict);
 /* One NV4097 method in the order the patched walker executes it. Must be
  * called for exactly the methods rsx_process_method sees, including the
  * flip-time ZSTENCIL reset write. */
+void rsx_vkb_constants(uint32_t word, const void* be, uint32_t n);   /* transform constants, big-endian, many at once */
 void rsx_vkb_method(uint32_t subch, uint32_t method, uint32_t arg);
 /* The patched walker's 0xFEAD flip word runs gcm_fifo_context_reset ->
  * rsx_state_reset. Call this at the same point: the engine keeps its own

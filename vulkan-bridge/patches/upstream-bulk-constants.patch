@@ -1,0 +1,140 @@
+--- a/rsx_draw_engine.c	2026-12-31 16:15:41.221411123 +0000
++++ b/rsx_draw_engine.c	2026-12-31 16:17:35.941036466 +0000
+@@ -162,6 +162,7 @@
+     u64 content_hash;
+     u64 sparse_hash;            /* eng_texture_sparse_hash, the per-frame check */
+     u32 last_full_frame;        /* g.frames of the last full content hash */
++    u32 same;                   /* full hashes in a row that found no change */
+     u32 last_hash_frame;
+     u64 last_use_serial;
+     u32 depth;                  /* slices of a 3D texture, else 1 */
+@@ -1666,6 +1667,8 @@
+  * every ENG_TEXHASH_FULL_EVERY frames. */
+ #define ENG_TEXHASH_STRIDE      2048u
+ #define ENG_TEXHASH_FULL_EVERY  8u          /* a power of two */
++#define ENG_TEXHASH_STABLE      8u          /* after so many without a change... */
++#define ENG_TEXHASH_RARE_EVERY  32u         /* ...only this often */
+ #define ENG_TEXHASH_SMALL       16384u      /* at or below: full every frame */
+ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
+                                    int* readable)
+@@ -1709,10 +1712,10 @@
+  * hashes of a scene's textures spread over the frames instead of landing on
+  * the same one. */
+ static int s_texhash_full_always;
+-static int eng_texture_full_rehash(u32 span, u32 last_full_frame)
++static int eng_texture_full_rehash(u32 span, u32 last_full_frame, u32 same)
+ {
+     return s_texhash_full_always || span <= ENG_TEXHASH_SMALL ||
+-           (u32)(g.frames - last_full_frame) >= ENG_TEXHASH_FULL_EVERY;
++           (u32)(g.frames - last_full_frame) >= (same >= ENG_TEXHASH_STABLE ? ENG_TEXHASH_RARE_EVERY : ENG_TEXHASH_FULL_EVERY);
+ }
+ 
+ static int eng_staging_reserve(u32 bytes)
+@@ -1886,9 +1889,12 @@
+                 hash = ~e->content_hash;
+                 e->rewritten = 0;
+             } else if (readable && (sparse != e->sparse_hash ||
+-                             eng_texture_full_rehash(span, e->last_full_frame))) {
++                             eng_texture_full_rehash(span, e->last_full_frame, e->same))) {
+                 hash = eng_texture_content_hash(location, offset, span, &readable);
+                 e->last_full_frame = g.frames;
++                if (hash != e->content_hash) e->same = 0;
++                else if (++e->same == ENG_TEXHASH_STABLE)      /* spread these too */
++                    e->last_full_frame -= (u32)(e - g.textures) * ENG_TEXHASH_FULL_EVERY & (ENG_TEXHASH_RARE_EVERY - 1u);
+             }
+             if (readable) e->sparse_hash = sparse;
+             e->last_hash_frame = g.frames;
+@@ -1962,7 +1968,7 @@
+         eng_texture* e = &g.textures[i];
+         if (e->location == location && e->offset >= offset && e->offset - offset < bytes) {
+             e->last_hash_frame = g.frames - 1u;
+-            e->last_full_frame = g.frames - ENG_TEXHASH_FULL_EVERY;   /* hash it all */
++            e->last_full_frame = g.frames - ENG_TEXHASH_RARE_EVERY;   /* hash it all */
+             e->rewritten = 1;
+         }
+     }
+@@ -3857,8 +3863,17 @@
+     row[3] = 0.0f;
+ }
+ 
++static void sink_end_draw(void* user, const rsx_dispatch* r);
++void rsx_fp_draw_begin(void);
++void rsx_fp_draw_end(void);
+ static void sink_end(void* user, const rsx_dispatch* r)
+ {
++    rsx_fp_draw_begin();
++    sink_end_draw(user, r);
++    rsx_fp_draw_end();
++}
++static void sink_end_draw(void* user, const rsx_dispatch* r)
++{
+     bridge_observe(VKB_OBS_DRAW, RSX_LOCATION_LOCAL, 0, UINT64_MAX);
+ #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+     /* Reproduce the measured fork's existing within-draw-only memo as a
+@@ -4535,6 +4550,23 @@
+     rsx_dispatch_method(&g.rsx, m, arg);
+ }
+ 
++/* A burst of transform constants, SET_TRANSFORM_CONSTANT[word..word + n): what
++ * n calls of rsx_draw_engine_method store, without the way there. be: the
++ * words as the guest wrote them. */
++void rsx_draw_engine_constants(u32 word, const void* be, u32 n)
++{
++    if (!g.ready || word >= 32u || n > 32u - word) return;
++    const u32 slot = g.rsx.regs[0x1EFCu >> 2];
++    u32 v[32];
++    memcpy(v, be, n * sizeof(u32));
++    for (u32 i = 0; i < n; i++) v[i] = __builtin_bswap32(v[i]);
++    memcpy(&g.rsx.regs[(0x1F00u >> 2) + word], v, n * sizeof(u32));
++    for (u32 i = 0; i < n; i++) g.rsx.seen[(0x1F00u >> 2) + word + i]++;
++    if (slot >= RSX_DSP_NUM_CONSTANTS) return;
++    const u32 first = slot * 4u + word, room = RSX_DSP_NUM_CONSTANTS * 4u;
++    if (first < room) memcpy(&g.rsx.constants[0][0] + first, v, (n < room - first ? n : room - first) * sizeof(u32));
++}
++
+ void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
+                                         u32 pitch, u32 width, u32 height)
+ {
+--- a/rsx_fp_decompiler.c	2026-12-31 16:17:27.542088552 +0000
++++ b/rsx_fp_decompiler.c	2026-12-31 16:17:27.558535695 +0000
+@@ -146,6 +146,7 @@
+ typedef struct {
+     const u8* uc;
+     u32 size;                       /* 0: empty */
++    u32 draw;                       /* the draw it was last compared in */
+     u32 capacity;
+     u32 n_constants;
+     u32 tex_units;                  /* rsx_fp_texture_units */
+@@ -160,11 +161,18 @@
+ #define FP_SHAPE_SEED 1469598103934665603ull
+ static int fp_shape_build(fp_shape* s, const u8* ucode, u32 max_bytes);
+ 
++/* One draw asks up to five times; its program is compared with the kept one
++ * the first time only. 0: not in a draw, compare always. */
++static _Thread_local u32 s_fp_draw, s_fp_draws;
++void rsx_fp_draw_begin(void) { if (!++s_fp_draws) s_fp_draws = 1; s_fp_draw = s_fp_draws; }
++void rsx_fp_draw_end(void) { s_fp_draw = 0; }
++
+ static const fp_shape* fp_shape_get(const u8* ucode, u32 max_bytes)
+ {
+     const u64 a = (u64)(uintptr_t)ucode >> 4;
+     fp_shape* s = &s_fp_shapes[(a ^ (a >> 8)) & (FP_SHAPES - 1u)];
+     if (s->uc == ucode && s->size && s->size <= max_bytes) {
++        if (s_fp_draw && s->draw == s_fp_draw) return s;
+         u64 differ = 0;
+         for (u32 i = 0; i < s->size; i += 16) {
+             u64 now[2], was[2], mask[2];
+@@ -173,9 +181,11 @@
+             memcpy(mask, s->mask + i, 16);
+             differ |= ((now[0] & mask[0]) ^ was[0]) | ((now[1] & mask[1]) ^ was[1]);
+         }
+-        if (!differ) return s;
++        if (!differ) { s->draw = s_fp_draw; return s; }
+     }
+-    return fp_shape_build(s, ucode, max_bytes) ? s : NULL;
++    if (!fp_shape_build(s, ucode, max_bytes)) return NULL;
++    s->draw = s_fp_draw;
++    return s;
+ }
+ 
+ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)

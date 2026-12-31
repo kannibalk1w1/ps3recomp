@@ -484,6 +484,14 @@ void rsx_vkb_method(uint32_t subch, uint32_t m, uint32_t arg)
     rsx_draw_engine_method((subch << 13) | m, arg);
 }
 
+void rsx_draw_engine_constants(uint32_t word, const void* be, uint32_t n);
+void rsx_vkb_constants(uint32_t word, const void* be, uint32_t n)
+{
+    if (!B.active) return;
+    B.st.nv4097_methods += n;
+    rsx_draw_engine_constants(word, be, n);
+}
+
 void rsx_vkb_display_buffer(uint32_t id, uint32_t offset, uint32_t pitch, uint32_t w, uint32_t h)
 {
     if (B.active) rsx_draw_engine_set_display_buffer(id, LOC_LOCAL, offset, pitch, w, h);

@@ -39,6 +39,11 @@ typedef struct rsx_gcm_tap {
      * skipped (guest memory at the destination is not written). */
     int  (*gpu_copy)(u32 src_location, u32 src_offset, u32 src_pitch,
                      u32 dst_location, u32 dst_offset, u32 dst_pitch, u32 w, u32 h);
+    /* Optional: n words of SET_TRANSFORM_CONSTANT from register `word` (0..31)
+     * on, as they lie in guest memory. Called in place of `method` and of
+     * rsx_process_method: for a host whose renderer is the observer. Nearly
+     * half of a busy frame's methods are these. */
+    void (*constants)(u32 word, const void* be, u32 n);
 } rsx_gcm_tap;
 /* Register before guest execution starts; NULL unregisters. */
 void rsx_gcm_set_tap(const rsx_gcm_tap* tap);

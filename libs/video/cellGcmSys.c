@@ -4295,7 +4295,8 @@ static void gcm_rsx_process_fifo_unlocked_fast(void)
     static int depth_pass_trace = 0;
     extern u32 g_rsx_last_reference;
     if (!s_gcm_context_ea) return;
-    if (!inited) { rsx_state_init(&state); depth_pass_trace = getenv("TJ_DEPTH_PASS_TRACE") != NULL; inited = 1; }
+    static int bulk;                   /* PS3RECOMP_GCM_BULK=0: constants one by one */
+    if (!inited) { rsx_state_init(&state); depth_pass_trace = getenv("TJ_DEPTH_PASS_TRACE") != NULL; const char* b = getenv("PS3RECOMP_GCM_BULK"); bulk = !b || strcmp(b, "0"); inited = 1; }
     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
     if (gcm_drain_debug_enabled()) { static int n = 0; if (n++ % 60 == 0)
         printf("[DRAIN] getoff=%08X put=%08X ref=%08X ctx.current=%08X\n", s_fifo_getoff, put,
@@ -4358,6 +4359,24 @@ static void gcm_rsx_process_fifo_unlocked_fast(void)
                 u32 m = (type == 0) ? method + i * 4 : method;
                 u32 data = vm_read32(dea), edge_get = s_fifo_getoff + 4;
                 const int is_nv4097 = subch < 8 && s_gcm_fifo_object_class[subch] == GCM_FIFO_OBJECT_NV4097;
+                if (is_nv4097 && bulk && s_gcm_tap && s_gcm_tap->constants && !depth_pass_trace) {
+                    u32 n = 0;
+                    if (type == 0 && m - 0x1F00u < 0x80u) {
+                        /* Up to the end of the packet, of the 32 registers, of the mapped megabyte, and to PUT. */
+                        n = s_fifo_packet.remaining;
+                        const u32 regs = (0x1F80u - m) >> 2, mapped = (0x100000u - (s_fifo_getoff & 0xFFFFFu)) >> 2;
+                        if (n > regs) n = regs;
+                        if (n > mapped) n = mapped;
+                        if (put > s_fifo_getoff && n > (put - s_fifo_getoff) >> 2) n = (put - s_fifo_getoff) >> 2;
+                        if (n) { rsx_flush_pending_draws(&state); s_gcm_tap->constants((m - 0x1F00u) >> 2, vm_base + dea, n); }
+                    } else if (m == 0x0100u) n = 1;       /* no operation */
+                    if (n) {
+                        s_fifo_getoff += n * 4u;
+                        s_fifo_packet.next_index += n;
+                        s_fifo_packet.remaining -= n;
+                        continue;
+                    }
+                }
                 int semaphore = (is_nv4097 && m != 0u && m != 0x1D70u && m != 0x1D74u &&
                                  (subch != 0 || m < 0x60u || m > 0x6Cu))
                     ? 0 : gcm_fifo_semaphore_method(&state, subch, m, data);

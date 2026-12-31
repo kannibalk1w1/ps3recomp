@@ -5,6 +5,7 @@ rsx_draw_engine_set_guest_memory
 rsx_draw_engine_init
 rsx_draw_engine_shutdown
 rsx_draw_engine_method
+rsx_draw_engine_constants
 rsx_draw_engine_set_display_buffer
 rsx_draw_engine_flush
 rsx_draw_engine_present

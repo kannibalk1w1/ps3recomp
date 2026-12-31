@@ -203,12 +203,11 @@ static void spurs_job_lane_release(SpursJobLane* lane)
 /* Job contexts come from a small heap pool instead of a fresh 260 KB stack
  * frame per job (hundreds of millions of jobs per long run).
  *
- * Default: every job still gets a fully zeroed context, as before.
- * TJ_SPU_CTX_REUSE=1: a recycled context is returned to the same all-zero
- * state by clearing only what the previous job could own -- registers and
+ * A recycled context is returned to the same all-zero state by clearing only what the previous job could own -- registers and
  * channel state, LS [0, its region end) and the descriptor/context block at
  * the top of LS. Full zeroing was 20-55% of SPU job time. Real jm2 does not
  * clear LS between jobs at all, so this stays at least as strict.
+ * TJ_SPU_CTX_REUSE=0: a fully zeroed context for every job, as before.
  * TJ_SPU_CTX_VERIFY=1 scans the rest of LS after every job and logs any
  * write outside the job's regions (that slot is then fully cleared). */
 #define JOB_LS_TOP_BLOCK 0x440u   /* descriptor (0x400) + context (0x40) */
@@ -240,8 +239,8 @@ static int tj_env_job_ctx_reuse(void)
     static int c = -1;
     if (c < 0) {
         const char* v = getenv("TJ_SPU_CTX_REUSE");
-        c = v && *v && strcmp(v, "0") != 0;
-        if (c) fprintf(stderr, "[tj-spu-ctx] job context reuse on\n");
+        c = !v || !*v || strcmp(v, "0") != 0;
+        if (!c) fprintf(stderr, "[tj-spu-ctx] job context reuse off\n");
     }
     return c;
 }

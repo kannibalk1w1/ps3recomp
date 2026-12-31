@@ -2600,6 +2600,13 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
             late_waiter_started_ms = tj_late_eventflag_now_ms();
     }
 
+    /* TJ_EF_WAIT_STATS=1: how often and how long the main thread waits here. */
+    static int main_stats = -1;
+    if (main_stats < 0) main_stats = getenv("TJ_EF_WAIT_STATS") != NULL;
+    const int counted = main_stats && registered && g_active_ctx && g_active_ctx->thread_id == 1;
+    LARGE_INTEGER counted_from = {0};
+    if (counted) QueryPerformanceCounter(&counted_from);
+
     int spun = 0;
     while (registered) {
         /* A GPU interrupt can arrive after the HLE entry safe point. Its guest
@@ -2629,7 +2636,6 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
             break;
         }
 
-#ifdef _WIN32
         if (!spun && g_active_ctx && g_active_ctx->thread_id == 1 && tj_ef_spin_us()) {
             spun = 1;                  /* once per wait, then sleep as before */
             LARGE_INTEGER f, t0, t1;
@@ -2646,7 +2652,6 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
             ef_lock(sync);
             continue;                  /* re-check under the lock */
         }
-#endif
         int signaled;
 #ifdef _WIN32
         LARGE_INTEGER wait_poll_start = {0};
@@ -2697,6 +2702,19 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
                 ea, pattern, received, waits);
     }
     ef_unlock(sync);
+    if (counted) {
+        static struct { unsigned waits; long long us; LARGE_INTEGER since; } h;   /* main thread only */
+        LARGE_INTEGER now, f;
+        QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
+        h.waits++; h.us += (now.QuadPart - counted_from.QuadPart) * 1000000 / f.QuadPart;
+        const double s = (double)(now.QuadPart - h.since.QuadPart) / (double)f.QuadPart;
+        if (s >= 5) {
+            if (h.since.QuadPart)
+                fprintf(stderr, "[tj-ef] main: %.0f waits a second, %.0f us each, %.1f%% of the time\n",
+                        h.waits / s, (double)h.us / h.waits, h.us / s / 1e4);
+            h.waits = 0; h.us = 0; h.since = now;
+        }
+    }
 #ifdef _WIN32
     if (wait_perf) {
         LARGE_INTEGER wait_perf_end;

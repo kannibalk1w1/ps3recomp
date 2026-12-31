@@ -228,8 +228,8 @@ static unsigned           s_registry_count = 0;
  * result.  Oversized images take the canonical fingerprint/registry path.
  *
  * The lock also makes registration + cache invalidation atomic with lookup.
- * Windows uses shared readers so independent dispatch threads do not serialize
- * their memcmp fast path; the portable pthread fallback uses one mutex. */
+ * Readers share it, so independent dispatch threads do not serialize their
+ * memcmp fast path. */
 #define SPU_JOB_LOOKUP_CACHE_SLOTS 16   /* 9 job images are live per frame */
 #define SPU_JOB_LOOKUP_CACHE_MAX_IMAGE SPU_LS_SIZE
 
@@ -258,15 +258,15 @@ static void spu_job_lookup_lock_exclusive(void)
 static void spu_job_lookup_unlock_exclusive(void)
 { ReleaseSRWLockExclusive(&s_spu_job_lookup_lock); }
 #else
-static pthread_mutex_t s_spu_job_lookup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t s_spu_job_lookup_lock = PTHREAD_RWLOCK_INITIALIZER;
 static void spu_job_lookup_lock_shared(void)
-{ pthread_mutex_lock(&s_spu_job_lookup_lock); }
+{ pthread_rwlock_rdlock(&s_spu_job_lookup_lock); }
 static void spu_job_lookup_unlock_shared(void)
-{ pthread_mutex_unlock(&s_spu_job_lookup_lock); }
+{ pthread_rwlock_unlock(&s_spu_job_lookup_lock); }
 static void spu_job_lookup_lock_exclusive(void)
-{ pthread_mutex_lock(&s_spu_job_lookup_lock); }
+{ pthread_rwlock_wrlock(&s_spu_job_lookup_lock); }
 static void spu_job_lookup_unlock_exclusive(void)
-{ pthread_mutex_unlock(&s_spu_job_lookup_lock); }
+{ pthread_rwlock_unlock(&s_spu_job_lookup_lock); }
 #endif
 
 static void spu_job_lookup_cache_invalidate_locked(void)

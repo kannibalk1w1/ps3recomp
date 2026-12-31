@@ -1718,11 +1718,33 @@ static u8 pad_sdl_trigger_to_u8(int raw)
  * publishes the state; the guest copies the latest. PS3RECOMP_PAD_THREAD=0
  * polls on the calling thread as before. */
 #define PAD_THREAD_INTERVAL_US 4000
+/* The motors run until the game sets them again: ask for (nearly) SDL's longest. */
+#define PAD_RUMBLE_MS 60000
 static pthread_t    s_pad_thread;
 static int          s_pad_thread_on = 0;          /* started; init/end only */
 static volatile int s_pad_thread_stop = 0;
 static PadHostState s_pad_polled[PAD_MAX_HOST_PORTS];   /* input thread's own */
 static struct { int pending; Uint16 large, small; } s_pad_rumble[PAD_MAX_HOST_PORTS];   /* pad_state_lock */
+
+/* How strong rumble is, in percent of what the game asks for (0 = off; the
+ * result stops at full speed). Tokyo Jungle asks for 40 % of full speed, which
+ * is hard to feel on a Steam Deck. Setting it gives a short sample. No locks:
+ * a host menu calls this from inside the poll. */
+static volatile int s_rumble_percent = -1, s_rumble_sample = 0;
+void cellPadSetRumbleStrength(int percent, int sample)
+{
+    s_rumble_percent = percent < 0 ? 0 : percent > 1000 ? 1000 : percent;
+    if (sample) s_rumble_sample = 1;
+}
+static u8 pad_rumble_scaled(u8 speed)
+{
+    if (s_rumble_percent < 0) {
+        const char* e = getenv("PS3RECOMP_PAD_RUMBLE");
+        cellPadSetRumbleStrength(e && *e ? atoi(e) : 100, 0);
+    }
+    const int v = speed * s_rumble_percent / 100;
+    return (u8)(v > 255 ? 255 : v);
+}
 
 /* A host menu over the game: sees port 0's buttons and its key (F1) on every
  * poll, and returns nonzero while it is open, which holds the game's input
@@ -1753,9 +1775,17 @@ static void* pad_thread_main(void* arg)
             const Uint16 large = s_pad_rumble[i].large, small = s_pad_rumble[i].small;
             s_pad_rumble[i].pending = 0;
             pad_state_unlock();
+            if (i == 0 && s_rumble_sample) {
+                s_rumble_sample = 0;
+                if (s_sdl_controllers[0]) {
+                    ps3recomp_sdl_lock();
+                    SDL_GameControllerRumble(s_sdl_controllers[0], (Uint16)(pad_rumble_scaled(100) * 257), 0, 300);
+                    ps3recomp_sdl_unlock();
+                }
+            }
             if (!rumble || !s_sdl_controllers[i]) continue;
             ps3recomp_sdl_lock();
-            SDL_GameControllerRumble(s_sdl_controllers[i], large, small, 100 /* duration ms */);
+            SDL_GameControllerRumble(s_sdl_controllers[i], large, small, PAD_RUMBLE_MS);
             ps3recomp_sdl_unlock();
         }
         struct timespec ts = { 0, PAD_THREAD_INTERVAL_US * 1000L };
@@ -2469,8 +2499,18 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
      * typed pointer directly dereferenced low guest memory as a host address
      * whenever Tokyo Jungle updated rumble. */
     const unsigned long long param_ea = (unsigned int)(uintptr_t)param;
-    const u8 small_motor = vm_read8(param_ea + CELL_PAD_ACTUATOR_PARAM_SMALL);
-    const u8 large_motor = vm_read8(param_ea + CELL_PAD_ACTUATOR_PARAM_LARGE);
+    /* The small motor is only on or off (0 or 1); the large one has 256 speeds. */
+    const u8 small_motor = pad_rumble_scaled(vm_read8(param_ea + CELL_PAD_ACTUATOR_PARAM_SMALL) ? 255 : 0);
+    const u8 large_motor = pad_rumble_scaled(vm_read8(param_ea + CELL_PAD_ACTUATOR_PARAM_LARGE));
+
+    static int trace = -1;
+    static u8 last[CELL_PAD_MAX_PORT_NUM][2];
+    if (trace < 0) { const char* e = getenv("PS3RECOMP_PAD_RUMBLE_LOG"); trace = e && e[0] == '1'; }
+    if (trace && port_no < CELL_PAD_MAX_PORT_NUM &&
+        (last[port_no][0] != small_motor || last[port_no][1] != large_motor)) {
+        last[port_no][0] = small_motor; last[port_no][1] = large_motor;
+        fprintf(stderr, "[cellPad] rumble port %u: small %u large %u\n", port_no, small_motor, large_motor);
+    }
 
     pad_state_lock();
 #if PAD_BACKEND_XINPUT
@@ -2496,7 +2536,7 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
             s_sdl_controllers[port_no],
             (Uint16)(large_motor * 257),
             (Uint16)(small_motor * 257),
-            100 /* duration ms */
+            PAD_RUMBLE_MS
         );
         ps3recomp_sdl_unlock();
     }

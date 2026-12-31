@@ -2058,8 +2058,19 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
     int watch = getenv("SPURS_KERN_WATCH") ? 1 : 0;
     int changes_logged = 0;
 
+    /* An instance that has had nothing for this thread for half a second is
+     * looked at every 8 ms, not every one: a title that only uses job chains
+     * and tasksets (run elsewhere) paid for 1000 wake-ups a second each.
+     * SPURS_KERN_NAP_MS sets the longer nap; 1 is the old behaviour. */
+    const char* nap_text = getenv("SPURS_KERN_NAP_MS");
+    int idle_nap = nap_text && *nap_text ? atoi(nap_text) : 8;
+    if (idle_nap < 1) idle_nap = 1;
+    if (idle_nap > 100) idle_nap = 100;
+    unsigned idle_passes = 0;
+
     while (!InterlockedCompareExchange(&si->kernel_stop, 0, 0)) {
-        Sleep(1);
+        Sleep(idle_passes > 500 && !watch ? (unsigned)idle_nap : 1u);
+        idle_passes++;
         u32 ea = si->ea;
         if (!ea || s_pm_off) continue;
 
@@ -2095,6 +2106,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             u32 sig = vm_read32(ea + SPURS_WKL_SIGNAL1) >> 16;
             for (u32 w = 0; w < 16; w++) {
                 u8 rc = *(vm_base + ea + SPURS_WKL_READY1 + w);
+                if (rc || (sig & (0x8000u >> w))) idle_passes = 0;
                 if ((rc || (sig & (0x8000u >> w))) && _seen[slot][w] < 4) {
                     _seen[slot][w]++;
                     fprintf(stderr, "[spurs-kern] \"%s\" POKE wid=%u ready=%u sig=%u enabled=%d state=%u\n",
@@ -2114,6 +2126,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * consumers, but their leaf ELFs are dispatched directly by
              * cellSpursCreateTask; never resolve/run a second taskset PM. */
             if (!workload || workload->kind != SPURS_WORKLOAD_POLICY) continue;
+            idle_passes = 0;
 
             /* A SPURS policy module is a PERSISTENT SPU program. The real kernel
              * schedules an ENABLED, runnable workload onto an SPU and the module

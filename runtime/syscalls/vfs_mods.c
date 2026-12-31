@@ -114,10 +114,12 @@ static void load(void)
     free(list);
 }
 
+int (*ps3_vfs_host_file)(const char* key, char* host_path, size_t cap);
+
 int ps3_vfs_mod_path(char* host_path, size_t cap)
 {
     pthread_once(&s_once, load);
-    if (!s_count) return 0;
+    if (!s_count && !ps3_vfs_host_file) return 0;
     const char* rel = after_usrdir(host_path);
     if (!rel) return 0;
     char key[1024];
@@ -125,8 +127,8 @@ int ps3_vfs_mod_path(char* host_path, size_t cap)
     for (; rel[i] && i + 1 < sizeof key; i++) key[i] = (char)tolower((unsigned char)rel[i]);
     key[i] = 0;
     const mod_file* f = find(key);
-    if (!f || strlen(f->path) >= cap) return 0;
-    strcpy(host_path, f->path);
-    return 1;
+    const int mod = f && strlen(f->path) < cap;
+    if (mod) strcpy(host_path, f->path);
+    return (ps3_vfs_host_file && ps3_vfs_host_file(key, host_path, cap)) || mod;
 }
 #endif

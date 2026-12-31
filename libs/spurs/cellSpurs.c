@@ -381,6 +381,11 @@ static inline void ef_unlock(EventFlagSync* s)
 #endif
 }
 
+/* Both polls below trade processor time (power) for shorter waits. A host that
+ * knows its frames are on time can switch them off, and on again. */
+static volatile int s_spin_off;
+void cellSpursHostSetSpin(int on) { s_spin_off = !on; }
+
 /* TJ_EF_SPIN_US (default 0): before its first sleep, the main PPU thread polls
  * the flag's pending byte for up to this many microseconds. Job batches it
  * waits on finish in ~0.1 ms, so this skips the condition-variable wake-up
@@ -394,7 +399,7 @@ static unsigned tj_ef_spin_us(void)
         v = n < 0 ? 0 : n > 2000 ? 2000 : n;
         if (v) fprintf(stderr, "[tj-ef] main-thread spin before sleep: %d us\n", v);
     }
-    return (unsigned)v;
+    return s_spin_off ? 0u : (unsigned)v;
 }
 
 /* Returns 1 if signaled, 0 if it timed out after `ms`. */
@@ -4517,7 +4522,7 @@ static DWORD WINAPI jc_pool_thread(LPVOID p)
     for (;;) {
         AcquireSRWLockExclusive(&s_jc_pool.lock);
         s_jc_pool.waiting++;
-        if (!s_jc_pool.count && !s_jc_pool.polling && spin > 0) {
+        if (!s_jc_pool.count && !s_jc_pool.polling && spin > 0 && !s_spin_off) {
             s_jc_pool.polling = 1;
             ReleaseSRWLockExclusive(&s_jc_pool.lock);
             QueryPerformanceCounter(&begin);

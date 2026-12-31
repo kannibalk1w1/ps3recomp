@@ -15,6 +15,9 @@
 extern "C" {
 #endif
 
+/* Host only: may waits poll before they sleep (TJ_EF_SPIN_US, TJ_JC_POOL_SPIN_US)? */
+void cellSpursHostSetSpin(int on);
+
 /* ---------------------------------------------------------------------------
  * Error codes
  * -----------------------------------------------------------------------*/

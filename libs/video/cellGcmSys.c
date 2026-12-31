@@ -1919,6 +1919,12 @@ static void tj_flip_promote_vblank(void)
     }
     const int host = __atomic_load_n(&s_tj_flip_fps, __ATOMIC_RELAXED);
     if (host ? host != 60 : !launched) return;
+    /* After a held 30 (tj_flip_hold30_vblank) the mode is 2 while the title's own
+     * "in 30 FPS mode" flag (+0x49C of its governor, at *0xC04150) is clear: it
+     * believes it runs at 60 and never goes back by itself. Put the mode right. */
+    const u32 governor = vm_read32(0x00C04150u);
+    if (governor && vm_read32(0x00C0410Cu) == 2u && vm_read8(governor + 0x49Cu) == 0)
+        vm_write32(0x00C0410Cu, 1u);
     /* The game's own tuning value "Flip30ModeLimitNum" (u32 at 0x3B43A0,
      * default 2): drop to 30 FPS once that many of the last 9 frames missed
      * a vblank. 2 trips on any brief hitch; TJ_FLIP30_LIMIT overrides it. */
@@ -2746,6 +2752,48 @@ static void gcm_swizzled_destination_scatter(u32 ea, const u8* staging,
     }
 }
 
+/* Sources of scaled-image copies, kept by the host at the moment the guest puts
+ * the copy in the FIFO. For titles that write over a source soon after, without
+ * asking whether the RSX has read it: on hardware the RSX is quick enough. The
+ * copy is matched by source, pitch, height and destination row. */
+static struct { u32 src, pitch, height, out_y; u8* data; } s_copy_sources[8];
+static u32 s_copy_source_next;
+static SRWLOCK s_copy_source_lock = SRWLOCK_INIT;
+
+void cellGcmHostKeepCopySource(u32 src_ea, u32 pitch, u32 height, u32 out_y)
+{
+    extern u32 ppu_vm_size;
+    const u64 bytes = (u64)pitch * height;
+    if (!bytes || bytes > (4u << 20) || src_ea + bytes > (ppu_vm_size ? (u64)ppu_vm_size : 1ull << 32)) return;
+    u8* data = (u8*)malloc((size_t)bytes);
+    if (!data) return;
+    memcpy(data, vm_ptr8(src_ea), (size_t)bytes);
+    AcquireSRWLockExclusive(&s_copy_source_lock);
+    u32 k = 0;
+    while (k < 8 && !(s_copy_sources[k].data && s_copy_sources[k].src == src_ea && s_copy_sources[k].out_y == out_y)) k++;
+    if (k == 8) k = s_copy_source_next++ % 8u;      /* one the RSX never took is replaced in turn */
+    u8* old = s_copy_sources[k].data;
+    s_copy_sources[k].src = src_ea; s_copy_sources[k].pitch = pitch; s_copy_sources[k].height = height;
+    s_copy_sources[k].out_y = out_y; s_copy_sources[k].data = data;
+    ReleaseSRWLockExclusive(&s_copy_source_lock);
+    free(old);
+}
+
+/* The kept bytes for this copy, now the caller's to free, or NULL. */
+static u8* gcm_take_copy_source(u32 src_ea, u32 pitch, u32 height, u32 out_y)
+{
+    u8* data = NULL;
+    AcquireSRWLockExclusive(&s_copy_source_lock);
+    for (u32 k = 0; k < 8 && !data; k++) {
+        if (!s_copy_sources[k].data || s_copy_sources[k].src != src_ea || s_copy_sources[k].pitch != pitch ||
+            s_copy_sources[k].height != height || s_copy_sources[k].out_y != out_y) continue;
+        data = s_copy_sources[k].data;
+        s_copy_sources[k].data = NULL;
+    }
+    ReleaseSRWLockExclusive(&s_copy_source_lock);
+    return data;
+}
+
 /* Default-off aggregate timing for the CPU NV3089 path.  It deliberately
  * measures the HLE-side work without changing the FIFO ordering or taking a
  * lock while a transfer is in progress. */
@@ -2970,48 +3018,6 @@ static void tj_gcm2d_perf_record(const TjGcm2dPerfCall* call, u64 now_ns)
     }
     tj_gcm2d_perf_unlock();
     if (report) tj_gcm2d_perf_log(&snapshot, now_ns, tj_gcm2d_perf_host_ms());
-}
-
-/* Sources of scaled-image copies, kept by the host at the moment the guest puts
- * the copy in the FIFO. For titles that write over a source soon after, without
- * asking whether the RSX has read it: on hardware the RSX is quick enough. The
- * copy is matched by source, pitch, height and destination row. */
-static struct { u32 src, pitch, height, out_y; u8* data; } s_copy_sources[8];
-static u32 s_copy_source_next;
-static SRWLOCK s_copy_source_lock = SRWLOCK_INIT;
-
-void cellGcmHostKeepCopySource(u32 src_ea, u32 pitch, u32 height, u32 out_y)
-{
-    extern u32 ppu_vm_size;
-    const u64 bytes = (u64)pitch * height;
-    if (!bytes || bytes > (4u << 20) || src_ea + bytes > (ppu_vm_size ? (u64)ppu_vm_size : 1ull << 32)) return;
-    u8* data = (u8*)malloc((size_t)bytes);
-    if (!data) return;
-    memcpy(data, vm_ptr8(src_ea), (size_t)bytes);
-    AcquireSRWLockExclusive(&s_copy_source_lock);
-    u32 k = 0;
-    while (k < 8 && !(s_copy_sources[k].data && s_copy_sources[k].src == src_ea && s_copy_sources[k].out_y == out_y)) k++;
-    if (k == 8) k = s_copy_source_next++ % 8u;      /* one the RSX never took is replaced in turn */
-    u8* old = s_copy_sources[k].data;
-    s_copy_sources[k].src = src_ea; s_copy_sources[k].pitch = pitch; s_copy_sources[k].height = height;
-    s_copy_sources[k].out_y = out_y; s_copy_sources[k].data = data;
-    ReleaseSRWLockExclusive(&s_copy_source_lock);
-    free(old);
-}
-
-/* The kept bytes for this copy, now the caller's to free, or NULL. */
-static u8* gcm_take_copy_source(u32 src_ea, u32 pitch, u32 height, u32 out_y)
-{
-    u8* data = NULL;
-    AcquireSRWLockExclusive(&s_copy_source_lock);
-    for (u32 k = 0; k < 8 && !data; k++) {
-        if (!s_copy_sources[k].data || s_copy_sources[k].src != src_ea || s_copy_sources[k].pitch != pitch ||
-            s_copy_sources[k].height != height || s_copy_sources[k].out_y != out_y) continue;
-        data = s_copy_sources[k].data;
-        s_copy_sources[k].data = NULL;
-    }
-    ReleaseSRWLockExclusive(&s_copy_source_lock);
-    return data;
 }
 
 static int gcm_scaled_image_in(u32 in_point)

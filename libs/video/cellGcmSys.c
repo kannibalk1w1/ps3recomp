@@ -2972,6 +2972,48 @@ static void tj_gcm2d_perf_record(const TjGcm2dPerfCall* call, u64 now_ns)
     if (report) tj_gcm2d_perf_log(&snapshot, now_ns, tj_gcm2d_perf_host_ms());
 }
 
+/* Sources of scaled-image copies, kept by the host at the moment the guest puts
+ * the copy in the FIFO. For titles that write over a source soon after, without
+ * asking whether the RSX has read it: on hardware the RSX is quick enough. The
+ * copy is matched by source, pitch, height and destination row. */
+static struct { u32 src, pitch, height, out_y; u8* data; } s_copy_sources[8];
+static u32 s_copy_source_next;
+static SRWLOCK s_copy_source_lock = SRWLOCK_INIT;
+
+void cellGcmHostKeepCopySource(u32 src_ea, u32 pitch, u32 height, u32 out_y)
+{
+    extern u32 ppu_vm_size;
+    const u64 bytes = (u64)pitch * height;
+    if (!bytes || bytes > (4u << 20) || src_ea + bytes > (ppu_vm_size ? (u64)ppu_vm_size : 1ull << 32)) return;
+    u8* data = (u8*)malloc((size_t)bytes);
+    if (!data) return;
+    memcpy(data, vm_ptr8(src_ea), (size_t)bytes);
+    AcquireSRWLockExclusive(&s_copy_source_lock);
+    u32 k = 0;
+    while (k < 8 && !(s_copy_sources[k].data && s_copy_sources[k].src == src_ea && s_copy_sources[k].out_y == out_y)) k++;
+    if (k == 8) k = s_copy_source_next++ % 8u;      /* one the RSX never took is replaced in turn */
+    u8* old = s_copy_sources[k].data;
+    s_copy_sources[k].src = src_ea; s_copy_sources[k].pitch = pitch; s_copy_sources[k].height = height;
+    s_copy_sources[k].out_y = out_y; s_copy_sources[k].data = data;
+    ReleaseSRWLockExclusive(&s_copy_source_lock);
+    free(old);
+}
+
+/* The kept bytes for this copy, now the caller's to free, or NULL. */
+static u8* gcm_take_copy_source(u32 src_ea, u32 pitch, u32 height, u32 out_y)
+{
+    u8* data = NULL;
+    AcquireSRWLockExclusive(&s_copy_source_lock);
+    for (u32 k = 0; k < 8 && !data; k++) {
+        if (!s_copy_sources[k].data || s_copy_sources[k].src != src_ea || s_copy_sources[k].pitch != pitch ||
+            s_copy_sources[k].height != height || s_copy_sources[k].out_y != out_y) continue;
+        data = s_copy_sources[k].data;
+        s_copy_sources[k].data = NULL;
+    }
+    ReleaseSRWLockExclusive(&s_copy_source_lock);
+    return data;
+}
+
 static int gcm_scaled_image_in(u32 in_point)
 {
     gcm_tap_unsupported(2);
@@ -3009,7 +3051,7 @@ static int gcm_scaled_image_in(u32 in_point)
     desc.clip_height = (u16)(s_gcm2d.scaled.clip_size >> 16);
     desc.out_x = (u16)(s_gcm2d.scaled.out_point & 0xFFFF);
     desc.out_y = (u16)(s_gcm2d.scaled.out_point >> 16);
-    /* Opt-in TJ_BLIT_CLIP_ABSOLUTE=1: Tokyo Jungle's 2D helper (func_001FC4EC)
+    /* Unless TJ_BLIT_CLIP_ABSOLUTE=0: Tokyo Jungle's 2D helper (func_001FC4EC)
      * writes one value to both CLIP_POINT and OUT_POINT, i.e. an absolute
      * destination clip. The blit code treats clip as relative to OUT_POINT, so
      * strips at y>=height were dropped as EMPTY and others landed at 2*offset.
@@ -3018,8 +3060,8 @@ static int gcm_scaled_image_in(u32 in_point)
         static int clip_abs = -1;
         if (clip_abs < 0) {
             const char* v = getenv("TJ_BLIT_CLIP_ABSOLUTE");
-            clip_abs = v && v[0] == '1' && v[1] == '\0';
-            if (clip_abs) fprintf(stderr, "[tj-blit-clip] absolute clip normalisation enabled\n");
+            clip_abs = !(v && v[0] == '0' && v[1] == '\0');
+            if (!clip_abs) fprintf(stderr, "[tj-blit-clip] absolute clip normalisation off\n");
         }
         if (clip_abs && s_gcm2d.scaled.clip_point == s_gcm2d.scaled.out_point &&
             s_gcm2d.scaled.clip_size == s_gcm2d.scaled.out_size &&
@@ -3270,7 +3312,11 @@ static int gcm_scaled_image_in(u32 in_point)
                 gcm_tap_span(0, tap_dst_local, tap_dst_off + (u32)desc.out_y * tap_dpitch + (u32)desc.out_x * tap_dbpp,
                              tap_dpitch, (u32)desc.out_width * tap_dbpp, desc.out_height);
             }
+            /* The host may have kept this source as it was when the guest asked. */
+            u8* kept = swizzled_destination ? NULL : gcm_take_copy_source(src_ea, tap_spitch, desc.in_height, desc.out_y);
+            if (kept) desc.src = kept;
             result = rsx_scaled_blit(&desc);
+            free(kept);
             if (result == RSX_SCALED_BLIT_OK && !swizzled_destination)
                 gcm_tap_span(1, tap_dst_local, tap_dst_off + (u32)desc.out_y * tap_dpitch + (u32)desc.out_x * tap_dbpp,
                              tap_dpitch, (u32)desc.out_width * tap_dbpp, desc.out_height);

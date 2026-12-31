@@ -2582,6 +2582,13 @@ static inline void gcm_tap_span(int wrote, int local, u32 off, u32 pitch, u32 ro
     if (f) f(local ? 0u : 1u, off, pitch, row_bytes, rows);
 }
 
+/* Vertex arrays and formats, texture units, the constants' slot: stored by
+ * rsx_process_method for its backend's draws, and nothing else. */
+static inline int gcm_draw_state_only(u32 m)
+{
+    return m - 0x1680u < 0x100u || m - 0x1A00u < 0x200u || m - 0x1840u < 0x40u || m == 0x1EFCu;
+}
+
 static void gcm_fifo_context_reset(rsx_state* state)
 {
     rsx_state_reset(state);
@@ -4301,6 +4308,8 @@ static void gcm_rsx_process_fifo_unlocked_fast(void)
     if (gcm_drain_debug_enabled()) { static int n = 0; if (n++ % 60 == 0)
         printf("[DRAIN] getoff=%08X put=%08X ref=%08X ctx.current=%08X\n", s_fifo_getoff, put,
                vm_read32(GCM_CONTROL_GUEST_ADDR + 8), vm_read32(s_gcm_context_ea + 0x8)); }
+    /* The observer is the renderer: what only a backend of rsx_commands.c would draw with need not go there. */
+    const int observer_draws = bulk && s_gcm_tap && s_gcm_tap->constants && !rsx_get_backend() && !depth_pass_trace;
     int budget = 0x100000;
     GcmIoMemo io_memo = { 0, 0, 0xFFFF };
     while (s_fifo_getoff != put && budget-- > 0) {
@@ -4359,7 +4368,7 @@ static void gcm_rsx_process_fifo_unlocked_fast(void)
                 u32 m = (type == 0) ? method + i * 4 : method;
                 u32 data = vm_read32(dea), edge_get = s_fifo_getoff + 4;
                 const int is_nv4097 = subch < 8 && s_gcm_fifo_object_class[subch] == GCM_FIFO_OBJECT_NV4097;
-                if (is_nv4097 && bulk && s_gcm_tap && s_gcm_tap->constants && !depth_pass_trace) {
+                if (is_nv4097 && observer_draws) {
                     u32 n = 0;
                     if (type == 0 && m - 0x1F00u < 0x80u) {
                         /* Up to the end of the packet, of the 32 registers, of the mapped megabyte, and to PUT. */
@@ -4395,7 +4404,7 @@ static void gcm_rsx_process_fifo_unlocked_fast(void)
                     cellGcmQueueUserInterrupt(data, edge_get);
                 }
                 else if (m == 0x0000u) { gcm_fifo_bind_object(subch, data); }
-                else if (is_nv4097) { if (depth_pass_trace) tj_depth_pass_trace(&state,m,data,ea,dea); rsx_process_method(&state,m,data); gcm_tap_method(subch,m,data); if (m==0x50) {
+                else if (is_nv4097) { if (depth_pass_trace) tj_depth_pass_trace(&state,m,data,ea,dea); if (!(observer_draws && gcm_draw_state_only(m))) rsx_process_method(&state,m,data); gcm_tap_method(subch,m,data); if (m==0x50) {
                     rsx_d3d12_backend_note_prefix_trigger(RSX_PREFIX_TRIGGER_REFERENCE);
                     const int prefix_rc = gcm_tap_prefix(rsx_d3d12_backend_complete_fifo_prefix(), RSX_COMPLETION_OTHER);
                     rsx_d3d12_backend_note_prefix_trigger(RSX_COMPLETION_OTHER);

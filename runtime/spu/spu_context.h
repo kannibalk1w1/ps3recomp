@@ -646,9 +646,11 @@ void spu_task_launch_check(spu_context* ctx, void* fn); /* SPURS task-launch    
  * thread so the normal Survival hot path avoids an out-of-line call on every
  * lifted transfer. -1 performs the first-call initialization. */
 extern SPU_THREAD_LOCAL int g_task9a00_transfer_diagnostics;
+extern int g_spu_transfer_diagnostics;   /* 0: none of them is asked for */
 #define SPU_TASK_LAUNCH_CHECK(ctx, tf) do {                            \
-        if ((ctx)->image_id != 15 ||                                  \
-            g_task9a00_transfer_diagnostics != 0)                     \
+        if (g_spu_transfer_diagnostics &&                             \
+            ((ctx)->image_id != 15 ||                                 \
+             g_task9a00_transfer_diagnostics != 0))                   \
             spu_task_launch_check((ctx), (void*)(tf));                \
     } while (0)
 /* Restore image_id after a call-bracket (adopt-on-serve); re-applies the

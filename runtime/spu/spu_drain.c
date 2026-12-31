@@ -422,9 +422,29 @@ void* volatile    g_pm_flow_ctx = 0;
  * that bail spin, the in-flight loads HAVE in fact completed in our model, so
  * set the done bit on the pending records -- the faithful sync equivalent of
  * the completion interrupt. Env LBP_JOBDRAIN (default off while validating). */
+#if defined(__GNUC__)
+__attribute__((aligned(64)))      /* read on every transfer by every worker */
+#endif
+int g_spu_transfer_diagnostics = 1;
+
 void spu_task_launch_check(spu_context* ctx, void* fn)
 {
     (void)fn;
+    /* All below is opt-in. Nothing asked for: SPU_TASK_LAUNCH_CHECK stops
+     * calling (1.8% of all processor time in Tokyo Jungle; on Windows also a
+     * locked read of one shared word per transfer of image 17). */
+    { static int s_known;
+      if (!s_known) {
+          static const char* const names[] = {
+              "TJ_SPU_PC_HIST", "TJ_SPU_PC_TIME", "SPU_DRAIN_TRACE_IMG", "TJ_LATE_JOB_TRACE",
+              "TJ_GEOMETRY_STAGE_TRACE", "SPURS_PM_FLOW", "SPURS_PM_FLOW_ALL", "LBP_JOBDRAIN" };
+          int on = 0;
+          for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) if (getenv(names[i])) on = 1;
+          g_spu_transfer_diagnostics = on;
+          s_known = 1;
+      }
+      if (!g_spu_transfer_diagnostics) return;
+    }
     if (ctx->image_id == 15 && g_task9a00_transfer_diagnostics < 0) {
         const char* hist = getenv("TJ_SPU_PC_HIST");
         const char* time = getenv("TJ_SPU_PC_TIME");

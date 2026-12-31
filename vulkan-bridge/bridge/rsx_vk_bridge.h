@@ -138,6 +138,7 @@ void rsx_vkb_request_fsr(int on);
 void rsx_vkb_request_wide(int on);
 /* Tokyo Jungle's HUD: at the screen's edges, and its size in percent (50-100). */
 void rsx_vkb_request_hud(int edges, int percent);
+void rsx_vkb_request_ui_hidden(int on);            /* leave out everything flat, for a photo */
 void rsx_vkb_request_hud_away(int permille);      /* the same parts: 0 = in place, 1000 = slid off the screen */
 float rsx_vkb_shape(void);
 /* 1: keep the guest's shape, black at the sides, for a screen whose 3D is laid

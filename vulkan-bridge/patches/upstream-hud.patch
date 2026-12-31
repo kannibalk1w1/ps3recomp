@@ -1,10 +1,11 @@
---- a/rsx_vulkan_backend.c	2026-12-31 15:39:22.441777979 +0000
-+++ b/rsx_vulkan_backend.c	2026-12-31 15:39:38.588487880 +0000
-@@ -588,6 +588,13 @@
+--- a/rsx_vulkan_backend.c	2026-12-31 15:49:05.385939738 +0000
++++ b/rsx_vulkan_backend.c	2026-12-31 15:56:47.586671355 +0000
+@@ -588,6 +588,14 @@
  float rsx_vulkan_backend_shape(void) { return s_wide.held || !s_wide.filled ? 1.0f : s_wide.shape; }
  void rsx_vulkan_backend_hold_shape(int on) { s_wide.held = on != 0; }
  void rsx_vulkan_backend_set_wide(int on) { s_wide.want = on != 0; }
-+static struct { volatile int edges, percent, away; int bars; } s_hud = { .edges = -1, .percent = 100 };
++static struct { volatile int edges, percent, away, none; int bars; } s_hud = { .edges = -1, .percent = 100 };
++void rsx_vulkan_backend_set_ui_hidden(int on) { s_hud.none = on != 0; }     /* for a photo: nothing flat is drawn */
 +void rsx_vulkan_backend_set_hud_away(int permille) { s_hud.away = permille < 0 ? 0 : permille > 1000 ? 1000 : permille; }
 +void rsx_vulkan_backend_set_hud(int edges, int percent)
 +{
@@ -14,7 +15,7 @@
  static void vk_sharp_drop(u32 texture, int uploaded);
  static VkImageView vk_sharp_view(u32 texture);
  static u32 s_ui_auto = 1;            /* the scale the window asks for */
-@@ -5993,6 +6000,56 @@
+@@ -5993,6 +6001,56 @@
      return rt;
  }
  
@@ -71,7 +72,7 @@
  static void vk_display_rebuild(void);
  /* The layer's size in guest pixels for the window as it is now. */
  static void vk_wide_size(u32* w, u32* h)
-@@ -6030,6 +6087,7 @@
+@@ -6030,6 +6088,7 @@
      const u32 shown = s_ui.surface == surface || vk_ui_start(surface) ? s_ui.handle : surface;
      s_wide.filled = s_wide.full;
      s_wide.deep = 0;
@@ -79,7 +80,19 @@
      return shown;
  }
  
-@@ -6247,6 +6305,14 @@
+@@ -6092,7 +6151,10 @@
+     if (s_e2.pipeline && s_epipe[s_e2.pipeline - 1].rs.depth_test) s_wide.deep++;
+     if (s_ui.handle) s_eng_bound.rt[0] = vk_ui_route(vertices, vertex_count, stride);
+     s_ui.drawing = s_ui.handle && s_ui.scale > 1u && s_eng_bound.rt[0] == s_ui.handle;
+-    if (s_ui.handle && s_eng_bound.rt[0] == s_ui.handle) s_ui.draws++;
++    if (s_ui.handle && s_eng_bound.rt[0] == s_ui.handle) {
++        s_ui.draws++;
++        if (s_hud.none) { s_eng_bound.rt[0] = rt; s_ui.drawing = 0; return; }
++    }
+     if (s_ui.drawing)
+         for (u32 m = s_e2.tex_mask, u = 0; m && u < RSX_MAX_TEXTURES; u++, m >>= 1)
+             if (m & 1u) vk_sharp_make(s_e2.tex[u]);
+@@ -6247,6 +6309,14 @@
              if ((u32)sc.offset.y + sc.extent.height > h) sc.extent.height = h - (u32)sc.offset.y;
          }
      }

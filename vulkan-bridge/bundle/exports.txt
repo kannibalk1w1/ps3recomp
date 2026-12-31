@@ -43,5 +43,6 @@ rsx_vulkan_backend_set_fsr
 rsx_vulkan_backend_set_wide
 rsx_vulkan_backend_set_hud
 rsx_vulkan_backend_set_hud_away
+rsx_vulkan_backend_set_ui_hidden
 rsx_vulkan_backend_shape
 rsx_vulkan_backend_hold_shape

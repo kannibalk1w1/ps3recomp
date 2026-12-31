@@ -325,9 +325,12 @@ void cellPadDebugPulse(u16 buttons, u32 hold_ms)
  *   <button> [hold_ms]      cross circle square triangle l1 r1 l2 r2 l3 r3
  *                           start select up down left right (default 150 ms)
  *   lstick <x> <y> [ms]     left stick, x/y in -1..1 (default 500 ms)
+ *   rstick <x> <y> [ms]     right stick
  * e.g. echo cross > $TJ_PAD_CMD. Off unless the variable is set. */
 static volatile int s_linux_lstick_x = 128, s_linux_lstick_y = 128;
 static volatile unsigned long long s_linux_lstick_until_ms = 0;
+static volatile int s_linux_rstick_x = 128, s_linux_rstick_y = 128;
+static volatile unsigned long long s_linux_rstick_until_ms = 0;
 static void pad_linux_cmd_poll(void)
 {
     static const char* path = NULL;
@@ -348,6 +351,13 @@ static void pad_linux_cmd_poll(void)
     char name[32] = {0};
     float x = 0, y = 0;
     unsigned ms = 0;
+    if (sscanf(line, "rstick %f %f %u", &x, &y, &ms) >= 2) {
+        s_linux_rstick_x = (int)(128 + (x < -1 ? -1 : x > 1 ? 1 : x) * 127);
+        s_linux_rstick_y = (int)(128 + (y < -1 ? -1 : y > 1 ? 1 : y) * 127);
+        s_linux_rstick_until_ms = now + (ms ? ms : 500);
+        fprintf(stderr, "[pad-cmd] rstick %.2f %.2f %u ms\n", x, y, ms ? ms : 500);
+        return;
+    }
     if (sscanf(line, "lstick %f %f %u", &x, &y, &ms) >= 2) {
         if (x < -1) x = -1; if (x > 1) x = 1; if (y < -1) y = -1; if (y > 1) y = 1;
         s_linux_lstick_x = (int)(128 + x * 127.5f);
@@ -1762,6 +1772,10 @@ static u8 pad_rumble_small(u8 small, u8 large)
  * poll, and returns nonzero while it is open, which holds the game's input
  * neutral. Set before cellPadInit; runs on the polling thread. */
 static int (*s_pad_menu)(unsigned buttons, int key);
+/* The sticks as they are, also while the menu keeps them from the game: lx, ly, rx, ry from the highest byte down. */
+static volatile u32 s_pad_sticks = 0x80808080u;
+u32 cellPadHostSticks(void);
+u32 cellPadHostSticks(void) { return s_pad_sticks; }
 void cellPadSetHostMenu(int (*menu)(unsigned buttons, int key)) { s_pad_menu = menu; }
 
 static void pad_poll_sdl2_locked(PadHostState* s_host_state);
@@ -1911,7 +1925,7 @@ static void pad_poll_sdl2_locked(PadHostState* s_host_state)
      * left stick = WASD, right stick = IJKL. */
 #if !defined(_WIN32)
     pad_linux_cmd_poll();
-    const int remote = s_linux_pulse_buttons != 0 || s_linux_lstick_until_ms != 0;
+    const int remote = s_linux_pulse_buttons != 0 || s_linux_lstick_until_ms != 0 || s_linux_rstick_until_ms != 0;
 #else
     const int remote = 0;
 #endif
@@ -1949,6 +1963,12 @@ static void pad_poll_sdl2_locked(PadHostState* s_host_state)
 #endif
         int rx = 128 + (k[SDL_SCANCODE_L] ? 127 : 0) - (k[SDL_SCANCODE_J] ? 128 : 0);
         int ry = 128 + (k[SDL_SCANCODE_K] ? 127 : 0) - (k[SDL_SCANCODE_I] ? 128 : 0);
+#ifndef _WIN32
+        if (s_linux_rstick_until_ms) {
+            if (pad_linux_now_ms() < s_linux_rstick_until_ms) { rx = s_linux_rstick_x; ry = s_linux_rstick_y; }
+            else s_linux_rstick_until_ms = 0;
+        }
+#endif
         if (!p->connected) {
             p->connected = 1; p->buttons = 0;
             p->analog_lx = p->analog_ly = p->analog_rx = p->analog_ry = 128;
@@ -1970,6 +1990,8 @@ static void pad_poll_sdl2_locked(PadHostState* s_host_state)
     }
     if (s_pad_menu) {
         const Uint8* k = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
+        s_pad_sticks = (u32)s_host_state[0].analog_lx << 24 | (u32)s_host_state[0].analog_ly << 16 |
+                       (u32)s_host_state[0].analog_rx << 8 | (u32)s_host_state[0].analog_ry;
         if (s_pad_menu(s_host_state[0].buttons, k && k[SDL_SCANCODE_F1])) {
             for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
                 const int connected = s_host_state[i].connected;

@@ -1774,6 +1774,29 @@ static u8 pad_rumble_small(u8 small, u8 large)
 static int (*s_pad_menu)(unsigned buttons, int key);
 /* The sticks as they are, also while the menu keeps them from the game: lx, ly, rx, ry from the highest byte down. */
 static volatile u32 s_pad_sticks = 0x80808080u;
+/* Which buttons press which: for each CELL_PAD_CTRL_* bit the buttons that set it; NULL: each its own. */
+static u16 s_pad_remap[16];
+static volatile int s_pad_remapped;
+void cellPadSetRemap(const unsigned short* from);
+void cellPadSetRemap(const unsigned short* from)
+{
+    if (!from) { s_pad_remapped = 0; return; }
+    if (s_pad_remapped && !memcmp(s_pad_remap, from, sizeof(s_pad_remap))) return;
+    s_pad_remapped = 0;
+    memcpy(s_pad_remap, from, sizeof(s_pad_remap));
+    s_pad_remapped = 1;
+}
+static void pad_remap(PadHostState* p)
+{
+    u16 b = 0;
+    for (int i = 0; i < 16; i++) if (p->buttons & s_pad_remap[i]) b |= (u16)(1u << i);
+    p->buttons = b;
+    if (!(b & CELL_PAD_CTRL_L2)) p->trigger_l2 = 0; else if (!p->trigger_l2) p->trigger_l2 = 255;
+    if (!(b & CELL_PAD_CTRL_R2)) p->trigger_r2 = 0; else if (!p->trigger_r2) p->trigger_r2 = 255;
+    p->press_triangle = (b & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0; p->press_circle = (b & CELL_PAD_CTRL_CIRCLE) ? 255 : 0;
+    p->press_cross = (b & CELL_PAD_CTRL_CROSS) ? 255 : 0;       p->press_square = (b & CELL_PAD_CTRL_SQUARE) ? 255 : 0;
+    p->press_l1 = (b & CELL_PAD_CTRL_L1) ? 255 : 0;             p->press_r1 = (b & CELL_PAD_CTRL_R1) ? 255 : 0;
+}
 u32 cellPadHostSticks(void);
 u32 cellPadHostSticks(void) { return s_pad_sticks; }
 void cellPadSetHostMenu(int (*menu)(unsigned buttons, int key)) { s_pad_menu = menu; }
@@ -2002,6 +2025,7 @@ static void pad_poll_sdl2_locked(PadHostState* s_host_state)
             }
         }
     }
+    if (s_pad_remapped) for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) if (s_host_state[i].connected) pad_remap(&s_host_state[i]);
 }
 
 static void pad_init_backend(void)

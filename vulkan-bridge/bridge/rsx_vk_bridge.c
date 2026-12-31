@@ -156,6 +156,7 @@ static void perf_observer(uint32_t op, uint32_t loc, uint32_t off, uint64_t span
 }
 unsigned long long rsx_vulkan_backend_kick(void);   /* engine bundle; no-op unless PS3RECOMP_VK_KICK=1 */
 unsigned long long rsx_vulkan_backend_kicks(void);
+int rsx_vulkan_backend_submit(void);
 static void perf_frame(void)
 {
     uint64_t now = perf_now();
@@ -624,7 +625,16 @@ int rsx_vkb_complete_prefix(uint32_t reason)
     }
     B.st.prefix_completions++;
     const uint64_t perf_t0 = s_perf > 0 ? perf_now() : 0;
-    rsx_draw_engine_flush();
+    /* In the development policy nothing drawn is written back here (below), so
+     * the guest sees the same whether the GPU has finished or not: submit
+     * without a wait. PS3RECOMP_VKB_EAGER_WRITEBACK=1 still waits. */
+    static int may_submit = -1;
+    if (may_submit < 0) {
+        const char* w = getenv("PS3RECOMP_VKB_EAGER_WRITEBACK");
+        may_submit = !(w && !strcmp(w, "1"));
+    }
+    if (!(may_submit && !B.strict && B.policy == RSX_VKB_POLICY_DEVELOPMENT_GPU_DEPTH && rsx_vulkan_backend_submit()))
+        rsx_draw_engine_flush();
     if (perf_t0) { P.prefix_n++; P.flush_ns += perf_now() - perf_t0; if (reason < 4) P.why[reason]++; }
     int bad = 0;
     check_draws();

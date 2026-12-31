@@ -36,6 +36,7 @@ rsx_vulkan_backend_depth_bounds
 rsx_vulkan_backend_guest_programs
 rsx_vulkan_backend_kick
 rsx_vulkan_backend_kicks
+rsx_vulkan_backend_submit
 rsx_vulkan_backend_overlay
 rsx_vulkan_backend_set_quality
 rsx_vulkan_backend_set_fsr

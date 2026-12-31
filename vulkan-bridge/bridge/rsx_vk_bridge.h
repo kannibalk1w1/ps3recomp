@@ -136,6 +136,8 @@ void rsx_vkb_request_fsr(int on);
  * the game has it, also while a frame without 3D is shown; below 1 the frame
  * is taller). */
 void rsx_vkb_request_wide(int on);
+/* Tokyo Jungle's HUD: at the screen's edges, and its size in percent (50-100). */
+void rsx_vkb_request_hud(int edges, int percent);
 float rsx_vkb_shape(void);
 /* 1: keep the guest's shape, black at the sides, for a screen whose 3D is laid
  * out to fit its flat pictures (rsx_vkb_shape() is 1 meanwhile). */

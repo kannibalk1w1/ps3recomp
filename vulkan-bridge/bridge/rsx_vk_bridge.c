@@ -722,6 +722,7 @@ int      rsx_vulkan_backend_overlay(const void* rgba, uint32_t w, uint32_t h, ui
 uint32_t rsx_vulkan_backend_set_quality(uint32_t scale, int fxaa);
 void     rsx_vulkan_backend_set_fsr(int on);
 void     rsx_vulkan_backend_set_wide(int on);
+void     rsx_vulkan_backend_set_hud(int edges, int percent);
 float    rsx_vulkan_backend_shape(void);
 void     rsx_vulkan_backend_hold_shape(int on);
 static struct {
@@ -756,6 +757,7 @@ void rsx_vkb_request_quality(uint32_t scale, int fxaa)
 }
 
 void rsx_vkb_request_fsr(int on) { rsx_vulkan_backend_set_fsr(on); }
+void rsx_vkb_request_hud(int edges, int percent) { rsx_vulkan_backend_set_hud(edges, percent); }
 void rsx_vkb_request_wide(int on) { rsx_vulkan_backend_set_wide(on); }
 float rsx_vkb_shape(void) { return rsx_vulkan_backend_shape(); }
 void rsx_vkb_hold_shape(int on) { rsx_vulkan_backend_hold_shape(on); }

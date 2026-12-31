@@ -1,10 +1,11 @@
---- a/rsx_vulkan_backend.c
-+++ b/rsx_vulkan_backend.c
-@@ -588,6 +588,12 @@
+--- a/rsx_vulkan_backend.c	2026-12-31 15:39:22.441777979 +0000
++++ b/rsx_vulkan_backend.c	2026-12-31 15:39:38.588487880 +0000
+@@ -588,6 +588,13 @@
  float rsx_vulkan_backend_shape(void) { return s_wide.held || !s_wide.filled ? 1.0f : s_wide.shape; }
  void rsx_vulkan_backend_hold_shape(int on) { s_wide.held = on != 0; }
  void rsx_vulkan_backend_set_wide(int on) { s_wide.want = on != 0; }
-+static struct { volatile int edges, percent; int bars; } s_hud = { .edges = -1, .percent = 100 };
++static struct { volatile int edges, percent, away; int bars; } s_hud = { .edges = -1, .percent = 100 };
++void rsx_vulkan_backend_set_hud_away(int permille) { s_hud.away = permille < 0 ? 0 : permille > 1000 ? 1000 : permille; }
 +void rsx_vulkan_backend_set_hud(int edges, int percent)
 +{
 +    s_hud.edges = edges != 0;
@@ -13,7 +14,7 @@
  static void vk_sharp_drop(u32 texture, int uploaded);
  static VkImageView vk_sharp_view(u32 texture);
  static u32 s_ui_auto = 1;            /* the scale the window asks for */
-@@ -5993,6 +5999,54 @@
+@@ -5993,6 +6000,56 @@
      return rt;
  }
  
@@ -23,6 +24,7 @@
 + * the time line (quads of 64 bytes in a plane of its own, far outside the
 + * screen before its shader); and last the bars, their panel first and then only
 + * small quads on it. What comes after those, a message's title for one, stays.
++ * "away" slides them off the screen: 0 = in place, 1000 = out of sight.
 + * out: scale, then the offset in guest pixels for a point p: p * k + out. */
 +static int vk_hud_place(const void* vertices, u32 count, u32 stride, float out[3])
 +{
@@ -32,7 +34,7 @@
 +        rsx_vulkan_backend_set_hud(e && e[0] == '1', p ? atoi(p) : 100);
 +    }
 +    const float k = (float)s_hud.percent / 100.0f;
-+    if ((!s_hud.edges && s_hud.percent == 100) || !s_wide.full ||
++    if ((!s_hud.edges && s_hud.percent == 100 && !s_hud.away) || !s_wide.full ||
 +        (count != 4u && count != 6u) || (stride != 48u && stride != 64u) || !s_e2.pipeline) return 0;
 +    float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
 +    for (u32 i = 0; i < count; i++) {
@@ -61,6 +63,7 @@
 +        return 0;
 +    }
 +    if (!s_hud.edges) dx = dy = 0.0f;
++    dy += (ay > 360.0f ? 0.32f : -0.32f) * (float)s_hud.away;
 +    out[0] = k; out[1] = ax + dx - k * ax; out[2] = ay + dy - k * ay;
 +    return 1;
 +}
@@ -68,7 +71,7 @@
  static void vk_display_rebuild(void);
  /* The layer's size in guest pixels for the window as it is now. */
  static void vk_wide_size(u32* w, u32* h)
-@@ -6030,6 +6084,7 @@
+@@ -6030,6 +6087,7 @@
      const u32 shown = s_ui.surface == surface || vk_ui_start(surface) ? s_ui.handle : surface;
      s_wide.filled = s_wide.full;
      s_wide.deep = 0;
@@ -76,7 +79,7 @@
      return shown;
  }
  
-@@ -6247,6 +6302,14 @@
+@@ -6247,6 +6305,14 @@
              if ((u32)sc.offset.y + sc.extent.height > h) sc.extent.height = h - (u32)sc.offset.y;
          }
      }

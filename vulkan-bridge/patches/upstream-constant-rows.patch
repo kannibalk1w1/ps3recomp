@@ -91,7 +91,7 @@
 +}
 +static void vk_eng_put_vs(u8* to, u32 bytes)
 +{
-+    if (!s_e2.vs_rows) { memcpy(to, s_e2.ucpu, bytes); return; }
++    if (!s_e2.vs_rows) { memcpy(to, vk_eng_ucpu(), bytes); return; }
 +    for (u32 k = 0; k < 8; k++)
 +        for (u64 m = s_e2.vs_used[k]; m; m &= m - 1u) {
 +            const u32 row = k * 64u + (u32)__builtin_ctzll(m);

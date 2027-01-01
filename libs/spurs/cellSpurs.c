@@ -2716,15 +2716,26 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
     }
     ef_unlock(sync);
     if (counted) {
-        static struct { unsigned waits; long long us; LARGE_INTEGER since; } h;   /* main thread only */
+        static struct { unsigned waits; long long us; LARGE_INTEGER since;
+                        struct { u32 lr, flag; u16 bits; unsigned n; long long us; } by[24]; } h;   /* main thread only */
         LARGE_INTEGER now, f;
         QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
         h.waits++; h.us += (now.QuadPart - counted_from.QuadPart) * 1000000 / f.QuadPart;
+        for (int i = 0; i < 24; i++) {
+            if (h.by[i].n && (h.by[i].lr != (u32)g_active_ctx->lr || h.by[i].flag != ea || h.by[i].bits != pattern)) continue;
+            h.by[i].lr = (u32)g_active_ctx->lr; h.by[i].flag = ea; h.by[i].bits = pattern; h.by[i].n++;
+            h.by[i].us += (now.QuadPart - counted_from.QuadPart) * 1000000 / f.QuadPart;
+            break;
+        }
         const double s = (double)(now.QuadPart - h.since.QuadPart) / (double)f.QuadPart;
         if (s >= 5) {
             if (h.since.QuadPart)
                 fprintf(stderr, "[tj-ef] main: %.0f waits a second, %.0f us each, %.1f%% of the time\n",
                         h.waits / s, (double)h.us / h.waits, h.us / s / 1e4);
+            for (int i = 0; i < 24 && h.by[i].n; i++)
+                fprintf(stderr, "[tj-ef]   lr %08X flag %08X bits %04X: %.0f a second, %.0f us each, %.1f%%\n", h.by[i].lr, h.by[i].flag,
+                        h.by[i].bits, h.by[i].n / s, (double)h.by[i].us / h.by[i].n, h.by[i].us / s / 1e4);
+            memset(h.by, 0, sizeof h.by);
             h.waits = 0; h.us = 0; h.since = now;
         }
     }
@@ -3860,6 +3871,8 @@ static int jc_stop_requested(void* opaque)
  * running job still leases its own jm2 worker number (spurs_job_lane_acquire),
  * which also caps live jobs per CellSpurs at nSpus across all chains.
  *
+ * TJ_JOBCHAIN_LANES_ASKED=1: only chains that ask for two or more SPUs.
+ *
  * TJ_JOBCHAIN_LANES_TRACE=1 prints per slot, about once a second: jobs run,
  * jobs that started while another job of the chain ran, barriers that drained
  * a window, and average width (job time / window wall time). Without
@@ -4013,6 +4026,13 @@ static int jc_lanes_width(int slot, LONG config)
     u32 nspus;
     if (width < 2 || max_cont < 2 || !spurs_ea || !vm_base) return 1;
     if (!jc_lanes_chain_allowed(s_jobchains[slot].jc_ea)) return 1;
+    /* TJ_JOBCHAIN_LANES_ASKED=1: only chains created with a request for two or
+     * more SPUs. Tokyo Jungle's skinning chain asks for 2 and the main thread
+     * waits for it; its chain of ~900 tiny jobs a frame asks for none, and a
+     * helper there is mostly wake-ups. */
+    static int asked = -1;
+    if (asked < 0) { const char* v = getenv("TJ_JOBCHAIN_LANES_ASKED"); asked = v && !strcmp(v, "1"); }
+    if (asked && s_jobchains[slot].init_request < 2) return 1;
     /* The kernel adds an SPU to a workload only while its contention is below
      * the ready count. Without auto-request that count is the chain's request
      * (0 treated as 1): jobs the game expects on one SPU stay serial. */

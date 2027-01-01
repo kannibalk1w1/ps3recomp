@@ -2142,6 +2142,29 @@ unsigned long long ps3_ms_now(void)
 static u32 s_fifo_getoff  = 0;
 static u32 s_fifo_calloff = 0;
 
+/* TJ_FIFO_RING_SHARE=1: the walker publishes its position (calloff << 32 |
+ * getoff) before every packet, so a wrapping producer can reuse the part of
+ * the ring already read while a drain is still running. Without it the
+ * producer can look only between drains. Always a packet start: mid-packet it
+ * lags behind GET, which only makes the reusable part smaller. */
+static atomic_ullong s_fifo_shared_pos = 0;
+static int gcm_fifo_ring_share(void)
+{
+    static atomic_int enabled = -1;
+    int on = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (on < 0) {
+        const char* v = getenv("TJ_FIFO_RING_SHARE");
+        on = v && strcmp(v, "1") == 0;
+        atomic_store_explicit(&enabled, on, memory_order_relaxed);
+    }
+    return on;
+}
+static inline void gcm_fifo_share_pos(void)
+{
+    atomic_store_explicit(&s_fifo_shared_pos,
+        ((unsigned long long)s_fifo_calloff << 32) | s_fifo_getoff, memory_order_release);
+}
+
 /* TJ_GEOM_FIFO_TRACE=1: bounded dump of CALL targets in the geometry side
  * arena. Both FIFO walkers run under s_gcm_fifo_lock, so this lazy config,
  * cap, and one pending outcome need no separate synchronization. */
@@ -3983,6 +4006,7 @@ static void gcm_rsx_process_fifo_profiled(void)
     u64 drain_begin = get_timestamp_ns();
     TjFifoPerfCall call = {};
     gcm_rsx_process_fifo_unlocked_profiled(&call);
+    if (!s_fifo_packet.remaining) gcm_fifo_share_pos();
     rsx_d3d12_backend_flush_texture_labels();
     u64 drain_end = get_timestamp_ns();
     /* The full table is copied only when a report is ready. Keep this stack
@@ -4003,6 +4027,7 @@ void cellGcm_rsx_process_fifo(void)
     }
     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
     gcm_rsx_process_fifo_unlocked_fast();
+    if (!s_fifo_packet.remaining) gcm_fifo_share_pos();
     rsx_d3d12_backend_flush_texture_labels();
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
     gcm_wait_signal(GCM_WAIT_CH_FIFO);     /* walker state now readable */
@@ -4313,8 +4338,10 @@ static void gcm_rsx_process_fifo_unlocked_fast(void)
     int budget = 0x100000;
     GcmIoMemo io_memo = { 0, 0, 0xFFFF };
     while (s_fifo_getoff != put && budget-- > 0) {
-        if (!s_fifo_packet.remaining)
+        if (!s_fifo_packet.remaining) {
+            gcm_fifo_share_pos();
             rsx_d3d12_backend_pulse_fence_wait_service();
+        }
         int resume = s_fifo_packet.remaining != 0;
         u32 ea = resume ? s_fifo_packet.header_ea : gcm_io2ea_memo(&io_memo, s_fifo_getoff);
         if (!ea) break;
@@ -4472,8 +4499,10 @@ static void gcm_rsx_process_fifo_unlocked_profiled(TjFifoPerfCall* perf_call)
 
     int budget = 0x100000;                    /* words per tick cap */
     while (s_fifo_getoff != put && budget-- > 0) {
-        if (!s_fifo_packet.remaining)
+        if (!s_fifo_packet.remaining) {
+            gcm_fifo_share_pos();
             rsx_d3d12_backend_pulse_fence_wait_service();
+        }
         int resume = s_fifo_packet.remaining != 0;
         u32 ea = resume ? s_fifo_packet.header_ea : gcm_io2ea(s_fifo_getoff);
         if (!ea) {
@@ -4735,7 +4764,15 @@ typedef struct GcmFifoWalkerView {
 
 static int gcm_fifo_walker_view(GcmFifoWalkerView* view)
 {
-    if (!TryAcquireSRWLockShared(&s_gcm_fifo_lock)) return 0;
+    if (!TryAcquireSRWLockShared(&s_gcm_fifo_lock)) {
+        if (!gcm_fifo_ring_share()) return 0;
+        const unsigned long long pos = atomic_load_explicit(&s_fifo_shared_pos,
+                                                            memory_order_acquire);
+        view->getoff = (u32)pos;
+        view->calloff = (u32)(pos >> 32);
+        view->remaining = 0;          /* a packet start: nothing half read */
+        return 1;
+    }
     view->getoff = s_fifo_getoff;
     view->calloff = s_fifo_calloff;
     view->remaining = s_fifo_packet.remaining;
@@ -4972,8 +5009,9 @@ s32 cellGcm_fifo_recycle_n(u32 ctx_ea, u32 count)
     GcmPollWait wait;
     gcm_poll_wait_begin(&wait, GCM_WAIT_SITE_RECYCLE, GCM_WAIT_CH_FIFO);
     wait.kick = gcm_fifo_kick_presenter_for_wait;
+    const int grace = gcm_fifo_ring_share() ? 0 : GCM_FIFO_WINDOW_SPINS;
     while (!gcm_fifo_recycle_ready(io_tail)) {
-        if (spins >= GCM_FIFO_WINDOW_SPINS && gcm_fifo_walker_view(&view)) {
+        if (spins >= grace && gcm_fifo_walker_view(&view)) {
             seen = 1;
             if (gcm_fifo_window_open(ctx_ea, begin, end, current, io_begin,
                                      io_tail, count, &view)) {

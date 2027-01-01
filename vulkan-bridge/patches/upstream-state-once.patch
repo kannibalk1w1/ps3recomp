@@ -1,6 +1,6 @@
 --- d/rsx_vulkan_backend.c	2027-01-01 13:50:33.722431614 +0000
 +++ e/rsx_vulkan_backend.c	2027-01-01 13:57:35.023677287 +0000
-@@ -6356,7 +6356,13 @@
+@@ -6356,7 +6356,14 @@
                                    .renderPass = rp, .framebuffer = fb,
                                    .renderArea = { { 0, 0 }, { w, h } } };
      if (!joined) pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -10,12 +10,13 @@
 +     * the driver's share of a draw. */
 +    static struct { VkPipeline pipe; VkViewport vp; VkRect2D sc; float blend[4], bounds[2], bias[2]; u32 stencil; VkBuffer vbuf, ibuf; VkDeviceSize voff; } was;
 +    const int all = !joined;
++    if (all) was.ibuf = VK_NULL_HANDLE;        /* a pass may open with a draw without indices: none is bound yet */
 +#define VK_NEW(field, now) (all || memcmp(&was.field, now, sizeof was.field) ? (memcpy(&was.field, now, sizeof was.field), 1) : 0)
 +    if (VK_NEW(pipe, &pipe)) pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
      const int inset = vk_wide() && s_eng_bound.rt[0] == s_ui.handle;       /* the guest's frame within the layer */
      int cover = 0;
      const u32 inx = inset ? s_wide.x * S : 0u, iny = inset ? s_wide.y * S : 0u;
-@@ -6398,22 +6404,25 @@
+@@ -6398,22 +6405,25 @@
          cover = 0;
          sc = (VkRect2D){ { 0, 0 }, { w, h } };
      }
@@ -50,7 +51,7 @@
      } else {
          pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
      }
-@@ -6426,9 +6435,11 @@
+@@ -6426,9 +6436,11 @@
          else { v.height = (float)iny * k; v.y = side ? (float)h - v.height : 0.0f; if (side) r.offset.y = (int32_t)(h - iny); }
          pvkCmdSetViewport(s_vk.cmd, 0, 1, &v);
          pvkCmdSetScissor(s_vk.cmd, 0, 1, &r);

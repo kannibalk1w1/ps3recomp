@@ -1,0 +1,65 @@
+--- d/rsx_vulkan_backend.c	2027-01-01 13:50:33.722431614 +0000
++++ e/rsx_vulkan_backend.c	2027-01-01 13:57:35.023677287 +0000
+@@ -6356,7 +6356,13 @@
+                                   .renderPass = rp, .framebuffer = fb,
+                                   .renderArea = { { 0, 0 }, { w, h } } };
+     if (!joined) pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+-    pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
++    /* What the draw before set in this same pass still holds: nothing else is
++     * recorded while one is open (vk_pass_end). Setting it again cost a fifth of
++     * the driver's share of a draw. */
++    static struct { VkPipeline pipe; VkViewport vp; VkRect2D sc; float blend[4], bounds[2], bias[2]; u32 stencil; VkBuffer vbuf, ibuf; VkDeviceSize voff; } was;
++    const int all = !joined;
++#define VK_NEW(field, now) (all || memcmp(&was.field, now, sizeof was.field) ? (memcpy(&was.field, now, sizeof was.field), 1) : 0)
++    if (VK_NEW(pipe, &pipe)) pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+     const int inset = vk_wide() && s_eng_bound.rt[0] == s_ui.handle;       /* the guest's frame within the layer */
+     int cover = 0;
+     const u32 inx = inset ? s_wide.x * S : 0u, iny = inset ? s_wide.y * S : 0u;
+@@ -6398,22 +6404,25 @@
+         cover = 0;
+         sc = (VkRect2D){ { 0, 0 }, { w, h } };
+     }
+-    pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+-    pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+-    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
+-    pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
+-    if (s_vk.depth_bounds_ok)
++    if (VK_NEW(vp, &vp)) pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
++    if (VK_NEW(sc, &sc)) pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
++    const u32 stencil = s_e2.stencil_ref & 0xFFu;
++    if (VK_NEW(stencil, &stencil)) pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil);
++    if (VK_NEW(blend, s_e2.blend_color)) pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
++    if (s_vk.depth_bounds_ok && VK_NEW(bounds, s_e2.depth_bounds))
+         pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
+-    pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);
++    if (VK_NEW(bias, s_e2.depth_bias)) pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);
+     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              P->cube_mask ? s_e2.split_pipe_layout : s_g.pipe_layout,
+                              0, 1, &set, 0, NULL);
+     if (kept_v) { vbuf = s_kept.b.buf; voff = s_kept.v; }
+     if (kept_i) { ibuf = s_kept.b.buf; ioff = s_kept.i; }
+-    pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &vbuf, &voff);
++    const int vnew = VK_NEW(vbuf, &vbuf) | VK_NEW(voff, &voff);
++    if (vnew) pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &vbuf, &voff);
+     if (indexed) {
+-        pvkCmdBindIndexBuffer(s_vk.cmd, ibuf, ioff, VK_INDEX_TYPE_UINT32);
+-        pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
++        /* The list's place goes into the draw: the buffer is bound once. */
++        if (VK_NEW(ibuf, &ibuf)) pvkCmdBindIndexBuffer(s_vk.cmd, ibuf, 0, VK_INDEX_TYPE_UINT32);
++        pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, (u32)(ioff / 4u), 0, 0);
+     } else {
+         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
+@@ -6426,9 +6435,11 @@
+         else { v.height = (float)iny * k; v.y = side ? (float)h - v.height : 0.0f; if (side) r.offset.y = (int32_t)(h - iny); }
+         pvkCmdSetViewport(s_vk.cmd, 0, 1, &v);
+         pvkCmdSetScissor(s_vk.cmd, 0, 1, &r);
+-        if (indexed) pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
++        was.vp = v; was.sc = r;
++        if (indexed) pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, (u32)(ioff / 4u), 0, 0);
+         else pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
++#undef VK_NEW
+     if (batched && vk_merge_on()) s_pass_fb = fb;      /* left open: vk_pass_end */
+     else { s_pass_fb = VK_NULL_HANDLE; pvkCmdEndRenderPass(s_vk.cmd); }
+     if (!batched) { vk_submit_and_wait(); return; }

@@ -64,6 +64,7 @@ patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-bulk-constants.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-constant-rows.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-kept-geometry.patch"
 patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-state-once.patch"
+patch --silent -d "$OUT" -p1 < "$HERE/../patches/upstream-shared-sets.patch"
 CC="${CC:-clang}"; CXX="${CXX:-clang++}"
 INC=(-I"$U/include" -I"$V" -I"$HERE/../bridge" -I"$U/runtime/spu" -I"$VKH/include" -isystem /usr/include/SDL2)
 DEF=(-DGLSLANG_IS_SHARED_LIBRARY=1 -DPS3RECOMP_RSX_VULKAN -D_GNU_SOURCE -DPS3RECOMP_HAVE_SPIRV_TRANSLATION=1)

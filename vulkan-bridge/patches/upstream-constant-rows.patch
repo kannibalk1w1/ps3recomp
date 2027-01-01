@@ -1,0 +1,121 @@
+--- a/rsx_draw_engine.c	2027-01-01 13:36:17.650174889 +0000
++++ b/rsx_draw_engine.c	2027-01-01 13:36:17.663277650 +0000
+@@ -2332,6 +2332,28 @@
+     rsx_vertex_layout_plan_init(layout, mask);
+ }
+ 
++/* Which transform constants the active vertex program names, a bit per row.
++ * 0 when they are not known in advance (an address register picks one, or
++ * there is no guest program): then it may read any of them. */
++extern int rsx_vk_eng_bind_vs_rows(const void* bind_fn, const u32* rows, const u64 used[8], const float tail[8]);
++static int eng_vs_rows(u64 used[8])
++{
++    const u8* uc = NULL;
++    u32 instrs = 0;
++    if (!eng_guest_programs(&uc, &instrs, NULL, NULL)) return 0;
++    memset(used, 0, 8u * sizeof used[0]);
++    for (u32 i = 0; i < instrs; i++) {
++        u32 d[4];
++        memcpy(d, uc + (size_t)i * 16u, sizeof d);
++        /* Register type 3 in any of the three sources (rsx_vp_decompiler.c). */
++        if (((d[2] >> 23) & 3u) != 3u && ((d[2] >> 6) & 3u) != 3u && ((d[3] >> 21) & 3u) != 3u) continue;
++        if ((d[3] >> 1) & 1u) return 0;
++        const u32 row = (d[1] >> 12) & 511u;
++        used[row >> 6] |= 1ull << (row & 63u);
++    }
++    return 1;
++}
++
+ /* What a draw runs before a title has loaded programs of its own.
+  *
+  * The reference engine has no fallback and drops such a draw, because a title
+@@ -4061,9 +4083,14 @@
+         xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
+         xf[6] = vp.translate[2];
+     }
+-    memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
+-    memcpy(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf);
+-    {
++    /* The block is 8 KB and most programs read a few rows of it: the backend
++     * takes those straight from the registers when it draws. */
++    u64 vs_used[8];
++    const int vs_rows = !pipeline_is_fixed && eng_vs_rows(vs_used) &&
++        rsx_vk_eng_bind_vs_rows((const void*)g.be->bind_vs_constants, &g.rsx.constants[0][0], vs_used, xf);
++    if (!vs_rows) {
++        memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
++        memcpy(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf);
+         float ps[RSX_VP_POINT_SIZE_ROW_FLOATS];
+         eng_point_row(ps);
+         memcpy(g.vp_cb + (RSX_DSP_NUM_CONSTANTS + 2) * 16u, ps, sizeof ps);
+@@ -4123,7 +4150,7 @@
+     for (u32 i = 0; i < n_targets; i++) handles[i] = g.surfaces[targets[i]].handle;
+     g.be->bind_targets(g.be->user, handles, n_targets, depth_handle);
+     g.be->bind_pipeline(g.be->user, pipeline);
+-    g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
++    if (!vs_rows) g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
+     g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
+     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
+     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
+--- a/rsx_vulkan_backend.c	2027-01-01 13:36:17.651327420 +0000
++++ b/rsx_vulkan_backend.c	2027-01-01 13:36:17.664545048 +0000
+@@ -4536,6 +4536,9 @@
+     u32          pipeline;
+     u32          vs_bytes, ps_bytes;
+     u8*          ucpu;                /* the constants, in the shared UBO's layout */
++    const u32*   vs_rows;             /* or the engine's registers, of which the program reads vs_used; then vs_tail */
++    u64          vs_used[8];
++    float        vs_tail[8];
+     u32          tex[RSX_BE_MAX_TEXTURES];
+     rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
+     u32          tex_mask;
+@@ -5021,6 +5024,32 @@
+     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
+     memcpy(s_e2.ucpu, data, bytes);
+     s_e2.vs_bytes = bytes;
++    s_e2.vs_rows = NULL;
++}
++/* The same binding without its copies: the draw that follows takes the rows its
++ * program names from `rows` itself. 0: not this backend, or turned off
++ * (PS3RECOMP_VK_VS_ROWS=0); then the engine binds the whole block. */
++int rsx_vk_eng_bind_vs_rows(const void* bind_fn, const u32* rows, const u64 used[8], const float tail[8])
++{
++    static int on = -1;
++    if (on < 0) { const char* v = getenv("PS3RECOMP_VK_VS_ROWS"); on = !v || strcmp(v, "0"); }
++    if (!on || bind_fn != (const void*)vk_eng_bind_vs_constants || !s_g.on || !vk_eng_ucpu() ||
++        s_g.ps_off < VK_VPCONST_BYTES) return 0;
++    s_e2.vs_rows = rows;
++    s_e2.vs_bytes = VK_VPCONST_BYTES;
++    memcpy(s_e2.vs_used, used, sizeof s_e2.vs_used);
++    memcpy(s_e2.vs_tail, tail, sizeof s_e2.vs_tail);
++    return 1;
++}
++static void vk_eng_put_vs(u8* to, u32 bytes)
++{
++    if (!s_e2.vs_rows) { memcpy(to, s_e2.ucpu, bytes); return; }
++    for (u32 k = 0; k < 8; k++)
++        for (u64 m = s_e2.vs_used[k]; m; m &= m - 1u) {
++            const u32 row = k * 64u + (u32)__builtin_ctzll(m);
++            memcpy(to + row * 16u, s_e2.vs_rows + row * 4u, 16u);
++        }
++    memcpy(to + RSX_MAX_VERTEX_CONSTANTS * 16u, s_e2.vs_tail, sizeof s_e2.vs_tail);
+ }
+ static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
+ {
+@@ -6228,7 +6257,7 @@
+                 if (pvkAllocateDescriptorSets(s_vk.device, &dai, &set) == VK_SUCCESS) {
+                     s_eb.sets++;
+                     s_eb.vb_head = vh; s_eb.ib_head = ih; s_eb.ub_head = uh;
+-                    memcpy((u8*)s_eb.ub.ptr + uvs, vk_eng_ucpu(), vsb);
++                    vk_eng_put_vs((u8*)s_eb.ub.ptr + uvs, vsb);
+                     memcpy((u8*)s_eb.ub.ptr + ups, vk_eng_ucpu() + s_g.ps_off, psb);
+                     if (!vk_eng_write_descriptors_to(P, set, s_eb.ub.buf, uvs, ups)) return;
+                     break;
+@@ -6261,7 +6290,7 @@
+         }
+         vbuf = s_vk.vertices.buf; ibuf = s_e2.indices.buf; voff = ioff = 0;
+         if (!vk_eng_ucpu()) return;
+-        memcpy(s_g.ubo.ptr, s_e2.ucpu, vsb);
++        vk_eng_put_vs((u8*)s_g.ubo.ptr, vsb);
+         memcpy((u8*)s_g.ubo.ptr + s_g.ps_off, s_e2.ucpu + s_g.ps_off, psb);
+         set = vk_eng_write_descriptors(P);
+         if (!set) return;

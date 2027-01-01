@@ -1,0 +1,529 @@
+--- b/rsx_draw_engine.c	2027-01-01 13:36:17.663277650 +0000
++++ d/rsx_draw_engine.c	2027-01-01 13:50:33.720525976 +0000
+@@ -3110,6 +3110,301 @@
+     dc.n_verts = dc.n_refs;
+ }
+ 
++/* ---- geometry that stays the same ------------------------------------------
++ * Most of a scene is the same buildings as in the frame before, and each was
++ * decoded, de-duplicated and copied to the GPU again every frame: a quarter of
++ * the renderer's time in Tokyo Jungle on a Steam Deck. An object whose indices
++ * and vertices hash to what they were is drawn from a copy the GPU kept. One
++ * whose vertices change (an animal) keeps its index list. Nothing is trusted
++ * for its address alone: guest memory is read and hashed for every draw.
++ * PS3RECOMP_VK_GEOMETRY=0: off; 2: also rebuild what is reused and compare.
++ * PS3RECOMP_VK_GEOMETRY_STATS=1: counts, every 600 frames. */
++#define GEO_SLOTS 8192u
++#define GEO_SPANS 4u
++#define GEO_NONE 0xFFFFFFFFu
++#define GEO_LEAST 64u                      /* references; below that nothing is gained */
++extern u32 rsx_vk_eng_geometry(const void* draw_fn);              /* the kept copies' generation; 0: none */
++extern u32 rsx_vk_eng_geometry_put(const void* data, u32 bytes);  /* offset, or GEO_NONE */
++extern const void* rsx_vk_eng_geometry_use(u32 vertices, u32 indices);
++typedef struct { u32 location, offset, bytes; } geo_span;
++/* An index list: which vertices it names, each once, and the triangles they make. */
++typedef struct {
++    u64 key;
++    rsx_vertex_ref* refs;
++    u32 n_refs, n_draw, gen, indices, frame;
++    u8 indexed, kept;
++} geo_list;
++/* The vertices one of them names in one set of arrays. */
++typedef struct {
++    u64 key, hash;
++    geo_span span[GEO_SPANS];
++    u32 n_spans, gen, vertices, frame;
++    u8 never, same, miss, wait;
++} geo_verts;
++static geo_list* s_geo_l;
++static geo_verts* s_geo_v;
++static u32 s_geo_nl, s_geo_nv;
++static struct { int on, stats; u32 gen, frame; u64 draws, whole, half, kept, wrong, fresh, learnt; } s_geo_st = { .on = -1 };
++static struct { geo_list* l; geo_verts* v; int hit, learn, keep; } s_geo_now;   /* hit: 1 all of it, 2 the index list */
++
++#if defined(__SSE2__)
++#include <emmintrin.h>
++#endif
++static u64 geo_hash(const u8* p, u64 n, u64 seed)
++{
++    u64 h = seed ^ (n * 0x9E3779B97F4A7C15ull);
++#if defined(__SSE2__)
++    if (n >= 64u) {
++        __m128i acc[4], key[4];
++        const __m128i step = _mm_set_epi64x((long long)0x9FB21C651E98DF25ull, (long long)0xC2B2AE3D27D4EB4Full);
++        for (int j = 0; j < 4; j++) {
++            key[j] = _mm_set_epi64x((long long)(0xD6E8FEB86659FD93ull * (u64)(2 * j + 3)), (long long)(0xA0761D6478BD642Full * (u64)(2 * j + 1)));
++            acc[j] = key[j];
++        }
++        u8 last[64];
++        for (;;) {
++            for (int j = 0; j < 4; j++) {
++                const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(p + 16 * j));
++                const __m128i x = _mm_xor_si128(v, key[j]);
++                acc[j] = _mm_add_epi64(acc[j], _mm_add_epi64(_mm_mul_epu32(x, _mm_shuffle_epi32(x, 0x31)), _mm_shuffle_epi32(v, 0x4E)));
++                key[j] = _mm_add_epi64(key[j], step);
++            }
++            p += 64; n -= 64;
++            if (n >= 64u) continue;
++            if (!n || p == last + 64) break;
++            memset(last, 0, sizeof last);
++            memcpy(last, p, (size_t)n);
++            p = last; n = 64;
++        }
++        u64 a[8];
++        memcpy(a, acc, sizeof a);
++        for (int j = 0; j < 8; j++) { h = (h ^ a[j]) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
++        return h;
++    }
++#endif
++    for (; n >= 4u; n -= 4u, p += 4) { u32 v; memcpy(&v, p, 4); h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
++    while (n--) { h = (h ^ *p++) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
++    return h;
++}
++
++/* Full tables keep what was drawn in the last seconds. */
++static void geo_sweep(u32 age)
++{
++    geo_list* l = (geo_list*)calloc(GEO_SLOTS, sizeof *l);
++    geo_verts* v = (geo_verts*)calloc(GEO_SLOTS, sizeof *v);
++    u32 nl = 0, nv = 0;
++    for (u32 i = 0; i < GEO_SLOTS && s_geo_l; i++) {
++        geo_list* e = &s_geo_l[i];
++        if (!l || !e->kept || s_geo_st.frame - e->frame >= age || nl > GEO_SLOTS / 2u) { free(e->refs); continue; }
++        u32 at = (u32)(e->key >> 32) & (GEO_SLOTS - 1u);
++        while (l[at].key) at = (at + 1u) & (GEO_SLOTS - 1u);
++        l[at] = *e; nl++;
++    }
++    for (u32 i = 0; i < GEO_SLOTS && s_geo_v && v; i++) {
++        const geo_verts* e = &s_geo_v[i];
++        if (!e->same || s_geo_st.frame - e->frame >= age || nv > GEO_SLOTS / 2u) continue;
++        u32 at = (u32)(e->key >> 32) & (GEO_SLOTS - 1u);
++        while (v[at].key) at = (at + 1u) & (GEO_SLOTS - 1u);
++        v[at] = *e; nv++;
++    }
++    free(s_geo_l); free(s_geo_v);
++    if (!l || !v || !age) { free(l); free(v); l = NULL; v = NULL; nl = nv = 0; }
++    s_geo_l = l; s_geo_v = v; s_geo_nl = nl; s_geo_nv = nv;
++}
++
++/* The hash of the draw's index lists; 0 when they cannot be read. */
++static u64 geo_index_hash(void)
++{
++    u64 h = 0x51;
++    rsx_dsp_index_array ia;
++    rsx_dsp_get_index_array(&g.rsx, &ia);
++    const u32 esz = ia.is_u32 ? 4u : 2u;
++    for (u32 b = 0; b < dc.n_idx; b++) {
++        const u64 start = (u64)ia.offset + (u64)dc.idx[b].first * esz, bytes = (u64)dc.idx[b].count * esz;
++        if (!bytes) continue;
++        if (start + bytes > 0x100000000ull) return 0;
++        const u8* p = eng_fetch_ptr(NULL, ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL, (u32)start, (u32)bytes);
++        if (!p) return 0;
++        h = geo_hash(p, bytes, h);
++    }
++    return h ? h : 1;
++}
++static u64 geo_vertex_hash(const geo_verts* e)
++{
++    u64 h = 0x52;
++    for (u32 i = 0; i < e->n_spans; i++) {
++        const u8* p = eng_fetch_ptr(NULL, e->span[i].location, e->span[i].offset, e->span[i].bytes);
++        if (!p) return 0;
++        h = geo_hash(p, e->span[i].bytes, h);
++    }
++    return h ? h : 1;
++}
++
++/* After dc_fetch: where the vertices came from. 0: not something to keep. */
++static int geo_spans(geo_verts* e, const rsx_vertex_layout_plan* layout, u32 n_refs)
++{
++    u64 total = 0;
++    e->n_spans = 0;
++    for (u32 slot = 0; slot < layout->count; slot++) {
++        const rsx_vertex_fetch_attr* f = &dc.fetch_plan.attr[layout->attrs[slot]];
++        if (!f->desc.type || !f->desc.size) continue;          /* its constant is in the key */
++        if (!f->stable_base) return 0;
++        u64 a = (u64)rsx_dsp_resolve_vertex_offset(dc.fetch_plan.base_offset, f->desc.offset) + (u64)f->stable_first * f->stride;
++        u64 b = a + (u64)(f->stable_last - f->stable_first) * f->stride + f->elem_size;
++        u32 i = 0;
++        for (; i < e->n_spans; i++) {
++            geo_span* s = &e->span[i];
++            if (s->location != f->desc.location || a > (u64)s->offset + s->bytes + 64u || b + 64u < s->offset) continue;
++            const u64 end = (u64)s->offset + s->bytes;
++            if (a > s->offset) a = s->offset;
++            if (b < end) b = end;
++            s->offset = (u32)a; s->bytes = (u32)(b - a);
++            break;
++        }
++        if (i < e->n_spans) continue;
++        if (i == GEO_SPANS) return 0;
++        e->span[i].location = f->desc.location; e->span[i].offset = (u32)a; e->span[i].bytes = (u32)(b - a);
++        e->n_spans++;
++    }
++    for (u32 i = 0; i < e->n_spans; i++) total += e->span[i].bytes;
++    /* A few vertices picked from all over a large array cost less to fetch. */
++    return e->n_spans && total <= 2ull * n_refs * layout->stride + 4096u;
++}
++
++/* Before dc_fetch. 1: nothing to fetch; 2: fetch the vertices of s_geo_now.e->refs; 0: everything. */
++static int geo_find(const rsx_vertex_layout_plan* layout, u32 prim)
++{
++    memset(&s_geo_now, 0, sizeof s_geo_now);
++    if (s_geo_st.on < 0) {
++        const char* v = getenv("PS3RECOMP_VK_GEOMETRY");
++        s_geo_st.on = v && *v ? atoi(v) : 1;
++        s_geo_st.stats = getenv("PS3RECOMP_VK_GEOMETRY_STATS") != NULL;
++    }
++    if (!s_geo_st.on || dc.inl || dc.n_immediate || dc.n_arr + dc.n_idx > 64u) return 0;
++    u64 count = 0;
++    for (u32 b = 0; b < dc.n_arr; b++) count += dc.arr[b].count;
++    for (u32 b = 0; b < dc.n_idx; b++) count += dc.idx[b].count;
++    if (count < GEO_LEAST || count > 0x1000000u) return 0;
++    s_geo_st.gen = rsx_vk_eng_geometry((const void*)g.be->draw);
++    if (!s_geo_st.gen) return 0;
++    if (!s_geo_l || s_geo_nl > GEO_SLOTS * 3u / 4u || s_geo_nv > GEO_SLOTS * 3u / 4u) {
++        geo_sweep(600u);
++        if (!s_geo_l) { s_geo_st.on = 0; return 0; }
++    }
++    s_geo_st.draws++;
++
++    /* The list, by what is in it: the game puts an animal's somewhere else each frame. */
++    u32 k[16u + 2u * 64u + 8u * RSX_DSP_NUM_VERTEX_ATTR], n = 0;
++    k[n++] = prim; k[n++] = dc.n_arr; k[n++] = dc.n_idx;
++    if (dc.n_idx) {
++        rsx_dsp_index_array ia;
++        rsx_dsp_get_index_array(&g.rsx, &ia);
++        const u64 h = geo_index_hash();
++        if (!h) return 0;
++        k[n++] = (u32)h; k[n++] = (u32)(h >> 32); k[n++] = ia.is_u32 ? 1u : 0u;
++        k[n++] = rsx_dsp_vertex_data_base_index(&g.rsx);
++        k[n++] = rsx_dsp_restart_index_enabled(&g.rsx, ia.is_u32) ? 1u : 0u;
++        k[n++] = rsx_dsp_restart_index(&g.rsx);
++    }
++    for (u32 b = 0; b < dc.n_arr; b++) { k[n++] = dc.arr[b].first; k[n++] = dc.arr[b].count; }
++    for (u32 b = 0; b < dc.n_idx; b++) k[n++] = dc.idx[b].count;
++    u64 key = geo_hash((const u8*)k, (u64)n * 4u, 0x50);
++    if (!key) key = 1;
++    u32 at = (u32)(key >> 32) & (GEO_SLOTS - 1u);
++    while (s_geo_l[at].key && s_geo_l[at].key != key) at = (at + 1u) & (GEO_SLOTS - 1u);
++    geo_list* l = &s_geo_l[at];
++    l->frame = s_geo_st.frame;
++    if (!l->key) { l->key = key; s_geo_nl++; s_geo_st.fresh++; return 0; }       /* kept when it comes back */
++    s_geo_now.l = l;
++    if (!l->kept || (l->indexed && l->gen != s_geo_st.gen)) { s_geo_now.learn = 1; s_geo_st.learnt++; return 0; }
++    s_geo_now.hit = 2;
++
++    /* The vertices: the list, and where they are. An animal's are somewhere else each frame: never hashed. */
++    rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_fetch_ptr, NULL);
++    n = 0;
++    k[n++] = (u32)l->key; k[n++] = (u32)(l->key >> 32);
++    k[n++] = layout->stride; k[n++] = layout->count;
++    k[n++] = dc.fetch_plan.base_offset; k[n++] = dc.fetch_plan.divider_mask;
++    for (u32 slot = 0; slot < layout->count; slot++) {
++        const u32 attr = layout->attrs[slot];
++        const rsx_vertex_fetch_attr* f = &dc.fetch_plan.attr[attr];
++        k[n++] = attr | f->desc.type << 8 | f->desc.size << 16;
++        if (!f->desc.type || !f->desc.size) { memcpy(&k[n], f->default_value, 16u); n += 4; continue; }
++        k[n++] = f->stride; k[n++] = f->desc.frequency; k[n++] = f->desc.offset; k[n++] = f->desc.location;
++    }
++    key = geo_hash((const u8*)k, (u64)n * 4u, 0x53);
++    if (!key) key = 1;
++    at = (u32)(key >> 32) & (GEO_SLOTS - 1u);
++    while (s_geo_v[at].key && s_geo_v[at].key != key) at = (at + 1u) & (GEO_SLOTS - 1u);
++    geo_verts* v = &s_geo_v[at];
++    v->frame = s_geo_st.frame;
++    s_geo_now.v = v;
++    if (!v->key) { v->key = key; v->vertices = GEO_NONE; s_geo_nv++; }
++    else if (v->wait) v->wait--;
++    else if (!v->never && v->n_spans) {
++        if (v->gen != s_geo_st.gen) v->vertices = GEO_NONE;
++        const u64 was = v->hash;
++        v->hash = geo_vertex_hash(v);
++        if (v->hash && v->hash == was) {
++            v->miss = 0;
++            if (v->vertices != GEO_NONE) { s_geo_now.hit = 1; s_geo_st.whole++; return 1; }
++            if (v->same < 2u) v->same++;
++            s_geo_now.keep = v->same == 2u;
++        } else {
++            v->same = 0; v->vertices = GEO_NONE;
++            if (was) { v->miss = (u8)(v->miss < 31u ? v->miss * 2u + 1u : 63u); v->wait = v->miss; }
++        }
++    }
++    s_geo_st.half++;
++    return 2;
++}
++
++/* The vertices of a kept reference list. */
++static int geo_fetch(const rsx_vertex_layout_plan* layout)
++{
++    const geo_list* l = s_geo_now.l;
++    rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, l->refs, l->n_refs);
++    if (!dc_reserve_verts((u64)l->n_refs * layout->stride)) return 0;
++    return rsx_vertex_fetch_many(&dc.fetch_plan, l->refs, l->n_refs, dc.verts);
++}
++
++/* Once a draw is built: keep what was the same before. All of it was fetched
++ * after it was hashed: should the guest have written in between, the hash is
++ * the old one and shows a change next time. */
++static void geo_note(const rsx_vertex_layout_plan* layout, int indexed, u32 n_draw)
++{
++    geo_list* l = s_geo_now.l;
++    geo_verts* v = s_geo_now.v;
++    if (s_geo_now.learn) {
++        free(l->refs);
++        l->kept = 0;
++        l->refs = (rsx_vertex_ref*)malloc((size_t)dc.n_refs * sizeof *l->refs);
++        if (!l->refs) return;
++        memcpy(l->refs, dc.refs, (size_t)dc.n_refs * sizeof *l->refs);
++        l->n_refs = dc.n_refs; l->n_draw = n_draw; l->indexed = (u8)(indexed != 0);
++        l->indices = indexed ? rsx_vk_eng_geometry_put(g.indices, n_draw * 4u) : GEO_NONE;
++        l->gen = s_geo_st.gen;
++        l->kept = !indexed || l->indices != GEO_NONE;
++        return;
++    }
++    if (s_geo_now.hit != 2) return;
++    if (!v->n_spans && !v->never) v->never = (u8)!geo_spans(v, layout, l->n_refs);
++    if (s_geo_now.keep) {
++        v->vertices = rsx_vk_eng_geometry_put(dc.verts, (indexed ? dc.n_verts : n_draw) * layout->stride);
++        v->gen = s_geo_st.gen;
++        if (v->vertices != GEO_NONE) s_geo_st.kept++;
++    }
++}
++
++static void geo_stats(void)
++{
++    if (++s_geo_st.frame % 600u || !s_geo_st.stats) return;
++    fprintf(stderr, "[RSX geometry] a frame: %.0f draws looked at, %.0f drawn from the kept copy, %.0f with a kept index list; %.1f newly kept, %.1f new lists, %.1f learnt; %u lists, %u sets of vertices, %llu wrong\n",
++            (double)s_geo_st.draws / 600, (double)s_geo_st.whole / 600, (double)s_geo_st.half / 600, (double)s_geo_st.kept / 600,
++            (double)s_geo_st.fresh / 600, (double)s_geo_st.learnt / 600, s_geo_nl, s_geo_nv, (unsigned long long)s_geo_st.wrong);
++    s_geo_st.draws = s_geo_st.whole = s_geo_st.half = s_geo_st.kept = s_geo_st.fresh = s_geo_st.learnt = 0;
++}
++
+ /* ---- sink ---------------------------------------------------------------- */
+ 
+ static void sink_begin(void* user, const rsx_dispatch* r, u32 prim)
+@@ -3949,12 +4244,36 @@
+ 
+     rsx_vertex_layout_plan layout;
+     eng_vertex_layout(&layout);
+-    dc_fetch(&layout, rebuild);
++    int indexed = 0;
++    u32 n_draw = 0;
++    if (!rebuild) memset(&s_geo_now, 0, sizeof s_geo_now);
++    const int geo = rebuild ? geo_find(&layout, prim) : 0;
++    if (geo) {
++        const geo_list* e = s_geo_now.l;
++        if (geo == 2 && !geo_fetch(&layout)) return;
++        dc.n_verts = e->n_refs; n_draw = e->n_draw; indexed = e->indexed;
++        if (geo == 1 && s_geo_st.on == 2) {
++            const u8* v = (const u8*)rsx_vk_eng_geometry_use(s_geo_now.v->vertices, GEO_NONE);
++            const u8* x = (const u8*)rsx_vk_eng_geometry_use(0, 0);
++            dc_fetch(&layout, rebuild);
++            int two = 0;
++            if (!dc.fetch_ok || !eng_topology_rebuild(prim, dc.refs_remapped, &two) || two != indexed || dc.n_verts != e->n_refs ||
++                memcmp(v, dc.verts, (size_t)(indexed ? dc.n_verts : n_draw) * layout.stride)) s_geo_st.wrong++;
++            else if (indexed) {
++                if (!dc_reserve_indices(n_draw)) return;
++                rsx_draw_engine_write_topology_indices(prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
++                                                       dc.refs_remapped ? dc.ref_remap.occurrence_to_unique : NULL, g.indices);
++                if (memcmp(x + e->indices, g.indices, (size_t)n_draw * 4u)) s_geo_st.wrong++;
++            }
++            rsx_vk_eng_geometry_use(GEO_NONE, GEO_NONE);
++        }
++    } else {
++        dc_fetch(&layout, rebuild);
++        n_draw = dc.n_source_refs;
++    }
+     if (!dc.n_verts || !dc.fetch_ok) return;
+ 
+-    int indexed = 0;
+-    u32 n_draw = dc.n_source_refs;
+-    if (rebuild) {
++    if (rebuild && !geo) {
+         if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) return;
+         n_draw = indexed
+             ? rsx_draw_engine_topology_index_count(prim, dc.n_source_refs,
+@@ -4057,7 +4376,7 @@
+     const u32 vtex_mask = sink_bind_vertex_textures(eng_vtex_mask(), vtextures,
+                                                     vsamplers);
+ 
+-    if (indexed) {
++    if (indexed && !geo) {
+         if (!dc_reserve_indices(n_draw)) return;
+         rsx_draw_engine_write_topology_indices(
+             prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
+@@ -4213,8 +4532,15 @@
+     }
+ 
+     const u32 uploaded = indexed ? dc.n_verts : n_draw;
+-    g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
+-               indexed ? g.indices : NULL, indexed ? n_draw : 0);
++    const void* vertices = dc.verts;
++    if (rebuild) geo_note(&layout, indexed, n_draw);
++    if (geo) {
++        const u32 i = indexed ? s_geo_now.l->indices : GEO_NONE;
++        if (geo == 1) vertices = rsx_vk_eng_geometry_use(s_geo_now.v->vertices, i);
++        else rsx_vk_eng_geometry_use(GEO_NONE, i);
++    }
++    g.be->draw(g.be->user, topology, vertices, uploaded, layout.stride,
++               indexed ? (geo ? (const u32*)(const void*)g.vp_cb : g.indices) : NULL, indexed ? n_draw : 0);
+     /* Counted only when the draw ran the guest's OWN programs, which is what
+      * the test hook means: a draw through the built-in pair is a draw, not
+      * evidence that the decompile-translate-compile path worked. */
+@@ -4552,6 +4878,7 @@
+     if (g.ready && g.be->shutdown) g.be->shutdown(g.be->user);
+ 
+     rsx_draw_engine_set_guest_memory(NULL, NULL);
++    geo_sweep(0);
+     free(dc.refs); free(dc.cuts); free(dc.verts); free(dc.immediate);
+     rsx_vertex_remap_destroy(&dc.ref_remap);
+     memset(&dc, 0, sizeof dc);
+@@ -4641,6 +4968,7 @@
+ 
+ void rsx_draw_engine_note_flip(u32 buffer_id)
+ {
++    geo_stats();
+     g.last_flip_buffer = buffer_id & 7u;
+     s_eng_flip_serial++;
+ }
+--- b/rsx_vulkan_backend.c	2027-01-01 13:36:17.664545048 +0000
++++ d/rsx_vulkan_backend.c	2027-01-01 13:50:33.722431614 +0000
+@@ -5291,6 +5291,7 @@
+ } s_eb = { .on = -1 };
+ static VkDeviceSize vk_eb_part(VkDeviceSize all) { return s_eb.parts > 1 ? all / 4u : all; }
+ static VkDeviceSize vk_eb_end(VkDeviceSize all) { return vk_eb_part(all) * (s_eb.part + 1u); }
++static struct { vk_buffer b; u32 head, gen, made, v, i; int failed; } s_kept;   /* see vk_kept_put */
+ static void vk_eb_rewind(void)
+ {
+     s_eb.vb_head = vk_eb_part(VK_EB_VB_BYTES) * s_eb.part;
+@@ -5351,6 +5352,7 @@
+ {
+     if (s_eb_pending) vk_eng_flush();
+     vk_destroy_buffer(&s_eb.vb);
++    if (s_kept.gen) { vk_destroy_buffer(&s_kept.b); s_kept.made = s_kept.gen; s_kept.gen = 0; }
+     vk_destroy_buffer(&s_eb.ib);
+     vk_destroy_buffer(&s_eb.ub);
+     vk_destroy_buffer(&s_eb.sb);
+@@ -6172,6 +6174,50 @@
+ 
+ static void vk_eng_draw_bound(rsx_topology topology, const void* vertices, u32 vertex_count,
+                               u32 stride, const u32* indices, u32 index_count);
++/* Geometry the engine found unchanged (rsx_draw_engine.c) stays in a buffer of
++ * its own and is drawn from there. Nearly full: wait for the GPU and start
++ * over, between two draws (a new generation: nothing kept before counts). */
++#define VK_KEPT_BYTES (64u << 20)
++#define VK_KEPT_NONE 0xFFFFFFFFu
++static u32 vk_kept_put(const void* data, u32 bytes)
++{
++    if (!data || !bytes || bytes > VK_KEPT_BYTES / 4u) return VK_KEPT_NONE;
++    if (s_kept.head + bytes > VK_KEPT_BYTES) return VK_KEPT_NONE;
++    const u32 at = s_kept.head;
++    memcpy((u8*)s_kept.b.ptr + at, data, bytes);
++    s_kept.head = (at + bytes + 63u) & ~63u;
++    return at;
++}
++static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
++                        u32 stride, const u32* indices, u32 index_count);
++u32 rsx_vk_eng_geometry(const void* draw_fn)
++{
++    if (draw_fn != (const void*)vk_eng_draw || s_kept.failed || !vk_eb_on()) return 0;
++    if (!s_kept.gen) {
++        if (vk_create_host_buffer(&s_kept.b, VK_KEPT_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !s_kept.b.coherent) {
++            s_kept.failed = 1;
++            VK_LOG("no memory to keep geometry in: built anew for each draw\n");
++            return 0;
++        }
++        s_kept.head = 0;
++        s_kept.gen = ++s_kept.made;
++        s_kept.v = s_kept.i = VK_KEPT_NONE;
++    }
++    if (s_kept.head > VK_KEPT_BYTES / 8u * 7u) {
++        vk_eng_flush();
++        s_kept.head = 0;
++        s_kept.made = ++s_kept.gen;
++        VK_LOG("kept geometry: started over (%u)\n", s_kept.gen);
++    }
++    return s_kept.gen;
++}
++u32 rsx_vk_eng_geometry_put(const void* data, u32 bytes) { return vk_kept_put(data, bytes); }
++/* The next draw takes its vertices, its indices or both from there. */
++const void* rsx_vk_eng_geometry_use(u32 vertices, u32 indices)
++{
++    s_kept.v = vertices; s_kept.i = indices;
++    return (const u8*)s_kept.b.ptr + (vertices == VK_KEPT_NONE ? 0u : vertices);
++}
+ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
+                         u32 stride, const u32* indices, u32 index_count)
+ {
+@@ -6182,12 +6228,13 @@
+     s_ui.drawing = s_ui.handle && s_ui.scale > 1u && s_eng_bound.rt[0] == s_ui.handle;
+     if (s_ui.handle && s_eng_bound.rt[0] == s_ui.handle) {
+         s_ui.draws++;
+-        if (s_hud.none) { s_eng_bound.rt[0] = rt; s_ui.drawing = 0; return; }
++        if (s_hud.none) { s_eng_bound.rt[0] = rt; s_ui.drawing = 0; s_kept.v = s_kept.i = VK_KEPT_NONE; return; }
+     }
+     if (s_ui.drawing)
+         for (u32 m = s_e2.tex_mask, u = 0; m && u < RSX_MAX_TEXTURES; u++, m >>= 1)
+             if (m & 1u) vk_sharp_make(s_e2.tex[u]);
+     vk_eng_draw_bound(topology, vertices, vertex_count, stride, indices, index_count);
++    s_kept.v = s_kept.i = VK_KEPT_NONE;
+     s_ui.drawing = 0;
+     s_eng_bound.rt[0] = rt;
+ }
+@@ -6227,8 +6274,11 @@
+     VkFramebuffer fb = vk_eng_framebuffer(rp, s_eng_bound.rt, n, dview, dkey, w, h);
+     if (!pipe || !rp || !fb) return;
+ 
+-    const VkDeviceSize vbytes = (VkDeviceSize)vertex_count * stride;
+-    const VkDeviceSize ibytes = (indices && index_count) ? (VkDeviceSize)index_count * 4u : 0;
++    const int kept_v = s_kept.gen && s_kept.v != VK_KEPT_NONE;
++    const int kept_i = s_kept.gen && s_kept.i != VK_KEPT_NONE && indices && index_count;
++    const VkDeviceSize vbytes = kept_v ? 0 : (VkDeviceSize)vertex_count * stride;
++    const int indexed = indices && index_count;
++    const VkDeviceSize ibytes = indexed && !kept_i ? (VkDeviceSize)index_count * 4u : 0;
+     VkBuffer vbuf = s_vk.vertices.buf, ibuf = s_e2.indices.buf;
+     VkDeviceSize voff = 0, ioff = 0;
+     VkDescriptorSet set = VK_NULL_HANDLE;
+@@ -6270,7 +6320,7 @@
+         if (batched && !set) batched = 0;
+     }
+     if (batched) {
+-        memcpy((u8*)s_eb.vb.ptr + voff, vertices, (size_t)vbytes);
++        if (vbytes) memcpy((u8*)s_eb.vb.ptr + voff, vertices, (size_t)vbytes);
+         if (ibytes) memcpy((u8*)s_eb.ib.ptr + ioff, indices, (size_t)ibytes);
+         vbuf = s_eb.vb.buf; ibuf = s_eb.ib.buf;
+         if (!s_eb_pending && vk_begin()) return;
+@@ -6282,8 +6332,10 @@
+         if (!joined) vk_cmd_after_everything(s_vk.cmd);
+     } else {
+         if (s_eb_pending) vk_eng_flush();
+-        if (vk_ensure_vertex_buffer(vbytes)) return;
+-        memcpy(s_vk.vertices.ptr, vertices, (size_t)vbytes);
++        if (vbytes) {
++            if (vk_ensure_vertex_buffer(vbytes)) return;
++            memcpy(s_vk.vertices.ptr, vertices, (size_t)vbytes);
++        }
+         if (ibytes) {
+             if (vk_eng_ensure_indices(ibytes)) return;
+             memcpy(s_e2.indices.ptr, indices, (size_t)ibytes);
+@@ -6356,8 +6408,10 @@
+     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              P->cube_mask ? s_e2.split_pipe_layout : s_g.pipe_layout,
+                              0, 1, &set, 0, NULL);
++    if (kept_v) { vbuf = s_kept.b.buf; voff = s_kept.v; }
++    if (kept_i) { ibuf = s_kept.b.buf; ioff = s_kept.i; }
+     pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &vbuf, &voff);
+-    if (ibytes) {
++    if (indexed) {
+         pvkCmdBindIndexBuffer(s_vk.cmd, ibuf, ioff, VK_INDEX_TYPE_UINT32);
+         pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
+     } else {
+@@ -6372,7 +6426,7 @@
+         else { v.height = (float)iny * k; v.y = side ? (float)h - v.height : 0.0f; if (side) r.offset.y = (int32_t)(h - iny); }
+         pvkCmdSetViewport(s_vk.cmd, 0, 1, &v);
+         pvkCmdSetScissor(s_vk.cmd, 0, 1, &r);
+-        if (ibytes) pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
++        if (indexed) pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
+         else pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
+     if (batched && vk_merge_on()) s_pass_fb = fb;      /* left open: vk_pass_end */

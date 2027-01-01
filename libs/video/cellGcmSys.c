@@ -4313,6 +4313,10 @@ static int gcm_recdbg_enabled(void)
     return enabled;
 }
 
+/* Called every few packets of a drain when set (on the draining thread, under
+ * the FIFO lock): a long drain must not hold up what is due at a fixed time. */
+void (*cellGcm_drain_service)(void);
+
 static void gcm_rsx_process_fifo_unlocked_fast(void)
 {
     if (rsx_d3d12_backend_fifo_faulted()) return;
@@ -4338,6 +4342,7 @@ static void gcm_rsx_process_fifo_unlocked_fast(void)
     int budget = 0x100000;
     GcmIoMemo io_memo = { 0, 0, 0xFFFF };
     while (s_fifo_getoff != put && budget-- > 0) {
+        if (cellGcm_drain_service && !(budget & 15)) cellGcm_drain_service();
         if (!s_fifo_packet.remaining) {
             gcm_fifo_share_pos();
             rsx_d3d12_backend_pulse_fence_wait_service();
